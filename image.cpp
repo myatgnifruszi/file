@@ -7,7 +7,6 @@
 #define NOMINMAX
 #define _WIN32_WINNT 0x0A00
 
-
 #include <windows.h>
 #include <windowsx.h>
 #include <objbase.h>
@@ -23,26 +22,27 @@
 #include <string>
 #include <vector>
 
-
 extern "C" {
 #include "viewer plugins.h"
+// Types and prototypes only. Nothing is linked against FFmpeg.
+#include <libavcodec/avcodec.h>
+#include <libavutil/avutil.h>
 }
-
 
 // Exports a function from the DLL (replaces the .def file; build with -Wl,--kill-at).
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
 
+#define TEXT_OF2(x) #x
+#define TEXT_OF(x) TEXT_OF2(x)
 
 // ================================================================ Settings
 
-
 static const UINT kCounterMs = 100; // counter hides after this idle time
 static const size_t kCacheMB = 512; // memory for extracted pages
-static const size_t kAnimMB = 256; // decoded frames kept per animation
+static const size_t kAnimMB = 256; // decoded frames kept per animated WebP
 static const size_t kMaxFileBytes = 256u * 1024 * 1024; // largest single image file
 static const size_t kProbeBytes = 256u * 1024; // first read when probing a file
 static const int kBackColor = COLOR_BTNFACE; // fills any space around an image
-
 
 static HINSTANCE g_module;
 static const wchar_t kClass[] = L"DOpusImageViewer";
@@ -52,24 +52,19 @@ static const UINT kTurnFile = WM_APP + 2; // wParam = DVIEWERACTION_PREV or _NEX
 static const UINT_PTR kCounterTimer = 1;
 static const UINT_PTR kAnimTimer = 2;
 
-
 // {C4A7D2E1-5B38-4A9C-9E64-1F0B7A83D516}
 static const GUID kPluginGuid =
     { 0xc4a7d2e1, 0x5b38, 0x4a9c, { 0x9e, 0x64, 0x1f, 0x0b, 0x7a, 0x83, 0xd5, 0x16 } };
 
-
 static int Width(const RECT& r) { return r.right - r.left; }
 static int Height(const RECT& r) { return r.bottom - r.top; }
 
-
 // ================================================================ File types
-
 
 static bool IsZip(const wchar_t* path)
 {
     return lstrcmpiW(PathFindExtensionW(path), L".zip") == 0;
 }
-
 
 // Formats the plugin can decode, both as standalone files and as ZIP entries.
 static bool IsSupportedImage(const wchar_t* path)
@@ -81,7 +76,6 @@ static bool IsSupportedImage(const wchar_t* path)
     return false;
 }
 
-
 // Reads up to 'limit' bytes from the start of a file.
 // Returns the total file size, or 0 on failure. The file is closed again at once.
 static long long ReadStart(const wchar_t* path, std::vector<BYTE>& data, size_t limit)
@@ -92,10 +86,8 @@ static long long ReadStart(const wchar_t* path, std::vector<BYTE>& data, size_t 
     if (file == INVALID_HANDLE_VALUE) return 0;
     std::unique_ptr<void, BOOL (WINAPI*)(HANDLE)> guard(file, CloseHandle);
 
-
     LARGE_INTEGER size = {};
     if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) return 0;
-
 
     size_t count = (size_t)std::min<long long>(size.QuadPart, (long long)limit);
     data.resize(count);
@@ -104,9 +96,7 @@ static long long ReadStart(const wchar_t* path, std::vector<BYTE>& data, size_t 
     return size.QuadPart;
 }
 
-
 // ================================================================ Libraries
-
 
 // Loads a DLL from a folder below the plugin's own folder (codec\ by default).
 // The altered search path makes its companion DLLs resolve from that folder too.
@@ -121,7 +111,6 @@ static HMODULE LoadLocal(const wchar_t* name, const wchar_t* folder = L"codec\\"
     return LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 }
 
-
 // Returns the first codec DLL that loads and really exports the wanted function.
 static HMODULE LoadAnyLocal(std::initializer_list<const wchar_t*> names, const char* required)
 {
@@ -134,7 +123,6 @@ static HMODULE LoadAnyLocal(std::initializer_list<const wchar_t*> names, const c
     return nullptr;
 }
 
-
 template <class T>
 static void Bind(HMODULE dll, T& fn, const char* name)
 {
@@ -142,9 +130,7 @@ static void Bind(HMODULE dll, T& fn, const char* name)
              : nullptr;
 }
 
-
 // ================================================================ Image libraries
-
 
 struct PngImage {
     void* opaque;
@@ -163,7 +149,6 @@ struct JxlInfo {
 };
 typedef int (*JxlRunner)(void*, void*, void*, void*, uint32_t, uint32_t);
 
-
 // libwebpdemux animation ABI
 static const int kDemuxAbi = 0x0107; // WEBP_DEMUX_ABI_VERSION
 static const int kWebpBgra = 3; // MODE_BGRA
@@ -179,37 +164,6 @@ struct WebpAnimInfo {
     uint32_t canvas_width, canvas_height, loop_count, bgcolor, frame_count;
     uint32_t pad[4];
 };
-
-
-// giflib 5 ABI (only the leading members that are used)
-struct GifColor {
-    uint8_t red, green, blue;
-};
-struct GifColorMap {
-    int ColorCount, BitsPerPixel;
-    bool SortFlag;
-    GifColor* Colors;
-};
-struct GifImageDesc {
-    int Left, Top, Width, Height;
-    bool Interlace;
-    GifColorMap* ColorMap;
-};
-struct GifFile {
-    int SWidth, SHeight, SColorResolution, SBackGroundColor;
-    uint8_t AspectByte;
-    GifColorMap* SColorMap;
-    int ImageCount;
-    GifImageDesc Image;
-    void* SavedImages;
-    int ExtensionBlockCount;
-    void* ExtensionBlocks;
-    int Error;
-    void* UserData;
-};
-typedef int (*GifReadFn)(GifFile*, uint8_t*, int);
-static const int kGifImage = 2, kGifExtension = 3, kGifTerminate = 4;
-
 
 struct Codecs {
     void* (*tjInit)();
@@ -244,14 +198,27 @@ struct Codecs {
     void* (*jxlRunnerCreate)(const void*, size_t);
     void (*jxlRunnerDestroy)(void*);
     size_t (*jxlThreads)();
-    GifFile* (*gifOpen)(void*, GifReadFn, int*);
-    int (*gifClose)(GifFile*, int*);
-    int (*gifRecord)(GifFile*, int*);
-    int (*gifImageDesc)(GifFile*);
-    int (*gifLine)(GifFile*, uint8_t*, int);
-    int (*gifExtension)(GifFile*, int*, uint8_t**);
-    int (*gifExtensionNext)(GifFile*, uint8_t**);
+    // FFmpeg
+    decltype(&::avcodec_find_decoder) avFindDecoder;
+    decltype(&::avcodec_alloc_context3) avAllocContext;
+    decltype(&::avcodec_open2) avOpen;
+    decltype(&::avcodec_send_packet) avSendPacket;
+    decltype(&::avcodec_receive_frame) avReceiveFrame;
+    decltype(&::avcodec_free_context) avFreeContext;
+    decltype(&::av_packet_alloc) avPacketAlloc;
+    decltype(&::av_new_packet) avNewPacket;
+    decltype(&::av_packet_unref) avPacketUnref;
+    decltype(&::av_packet_free) avPacketFree;
+    decltype(&::av_frame_alloc) avFrameAlloc;
+    decltype(&::av_frame_unref) avFrameUnref;
+    decltype(&::av_frame_free) avFrameFree;
 
+    bool HasFFmpeg() const
+    {
+        return avFindDecoder && avAllocContext && avOpen && avSendPacket &&
+               avReceiveFrame && avFreeContext && avPacketAlloc && avNewPacket &&
+               avPacketUnref && avPacketFree && avFrameAlloc && avFrameUnref && avFrameFree;
+    }
 
     Codecs()
     {
@@ -263,19 +230,16 @@ struct Codecs {
         Bind(jpeg, tjErrorCode, "tjGetErrorCode");
         Bind(jpeg, tjDestroy, "tjDestroy");
 
-
         HMODULE png = LoadAnyLocal({ L"libpng16.dll", L"libpng16-16.dll" },
                                    "png_image_begin_read_from_memory");
         Bind(png, pngBegin, "png_image_begin_read_from_memory");
         Bind(png, pngFinish, "png_image_finish_read");
         Bind(png, pngFree, "png_image_free");
 
-
         HMODULE webp = LoadAnyLocal(
             { L"libwebp.dll", L"libwebp-7.dll", L"libwebpdecoder-3.dll" }, "WebPGetInfo");
         Bind(webp, webpInfo, "WebPGetInfo");
         Bind(webp, webpDecode, "WebPDecodeBGRAInto");
-
 
         HMODULE demux = LoadAnyLocal({ L"libwebpdemux.dll", L"libwebpdemux-2.dll" },
                                      "WebPAnimDecoderNewInternal");
@@ -286,7 +250,6 @@ struct Codecs {
         Bind(demux, animMore, "WebPAnimDecoderHasMoreFrames");
         Bind(demux, animReset, "WebPAnimDecoderReset");
         Bind(demux, animDelete, "WebPAnimDecoderDelete");
-
 
         HMODULE jxl = LoadAnyLocal({ L"jxl.dll", L"libjxl.dll" }, "JxlDecoderCreate");
         Bind(jxl, jxlCreate, "JxlDecoderCreate");
@@ -300,7 +263,6 @@ struct Codecs {
         Bind(jxl, jxlOutSize, "JxlDecoderImageOutBufferSize");
         Bind(jxl, jxlSetOut, "JxlDecoderSetImageOutBuffer");
 
-
         HMODULE threads = LoadAnyLocal({ L"jxl_threads.dll", L"libjxl_threads.dll" },
                                        "JxlThreadParallelRunner");
         Bind(threads, jxlRunner, "JxlThreadParallelRunner");
@@ -308,18 +270,28 @@ struct Codecs {
         Bind(threads, jxlRunnerDestroy, "JxlThreadParallelRunnerDestroy");
         Bind(threads, jxlThreads, "JxlThreadParallelRunnerDefaultNumWorkerThreads");
 
+        // The DLL names follow the major versions of the headers used to build.
+        HMODULE util = LoadAnyLocal(
+            { L"avutil-" TEXT_OF(LIBAVUTIL_VERSION_MAJOR) L".dll" }, "av_frame_alloc");
+        Bind(util, avFrameAlloc, "av_frame_alloc");
+        Bind(util, avFrameUnref, "av_frame_unref");
+        Bind(util, avFrameFree, "av_frame_free");
 
-        HMODULE gif = LoadAnyLocal({ L"libgif.dll", L"libgif-7.dll" }, "DGifOpen");
-        Bind(gif, gifOpen, "DGifOpen");
-        Bind(gif, gifClose, "DGifCloseFile");
-        Bind(gif, gifRecord, "DGifGetRecordType");
-        Bind(gif, gifImageDesc, "DGifGetImageDesc");
-        Bind(gif, gifLine, "DGifGetLine");
-        Bind(gif, gifExtension, "DGifGetExtension");
-        Bind(gif, gifExtensionNext, "DGifGetExtensionNext");
+        HMODULE codec = LoadAnyLocal(
+            { L"avcodec-" TEXT_OF(LIBAVCODEC_VERSION_MAJOR) L".dll" },
+            "avcodec_find_decoder");
+        Bind(codec, avFindDecoder, "avcodec_find_decoder");
+        Bind(codec, avAllocContext, "avcodec_alloc_context3");
+        Bind(codec, avOpen, "avcodec_open2");
+        Bind(codec, avSendPacket, "avcodec_send_packet");
+        Bind(codec, avReceiveFrame, "avcodec_receive_frame");
+        Bind(codec, avFreeContext, "avcodec_free_context");
+        Bind(codec, avPacketAlloc, "av_packet_alloc");
+        Bind(codec, avNewPacket, "av_new_packet");
+        Bind(codec, avPacketUnref, "av_packet_unref");
+        Bind(codec, avPacketFree, "av_packet_free");
     }
 };
-
 
 static const Codecs& GetCodecs()
 {
@@ -327,14 +299,11 @@ static const Codecs& GetCodecs()
     return codecs;
 }
 
-
-// ================================================================ Decoding
-
+// ================================================================ Images
 
 struct Image {
     int width = 0, height = 0;
     std::vector<BYTE> pixels; // top-down BGRA
-
 
     bool Allocate(long long w, long long h)
     {
@@ -345,38 +314,6 @@ struct Image {
         return true;
     }
 };
-
-
-struct Picture {
-    Image full; // the image, or frame 0 of an animation
-    Image fit; // downscaled copy; empty if the image already fits
-    std::vector<Image> rest; // animation frames 1..n-1
-    std::vector<UINT> delays; // one per frame, in milliseconds
-    uint32_t loops = 0; // 0 = forever
-};
-
-
-// Scale at which the image exactly fits inside a w x h box.
-static double FitScale(const Image& img, int w, int h)
-{
-    return std::min((double)w / img.width, (double)h / img.height);
-}
-
-
-// Scale at which the image completely covers a w x h box.
-static double CoverScale(const Image& img, int w, int h)
-{
-    return std::max((double)w / img.width, (double)h / img.height);
-}
-
-
-// Image size at the given scale, rounded, at least 1 x 1.
-static SIZE Scaled(const Image& img, double scale)
-{
-    return { std::max(1L, (LONG)(img.width * scale + 0.5)),
-             std::max(1L, (LONG)(img.height * scale + 0.5)) };
-}
-
 
 // Puts transparency on white.
 static void FlattenAlpha(Image& img)
@@ -390,6 +327,190 @@ static void FlattenAlpha(Image& img)
     }
 }
 
+// ================================================================ GIF (libavcodec)
+
+// The bytes of one frame: its extension blocks plus its image block.
+struct GifFrame {
+    size_t begin, end;
+    UINT delay; // milliseconds, exactly as stored in the file
+};
+
+static bool SkipSubBlocks(const BYTE* d, size_t n, size_t& p)
+{
+    while (p < n) {
+        size_t length = d[p++];
+        if (!length) return true;
+        if (length > n - p) break;
+        p += length;
+    }
+    return false;
+}
+
+// Finds frame boundaries, delays and the loop count. No pixels are decoded.
+static bool IndexGif(const std::vector<BYTE>& data, std::vector<GifFrame>& frames,
+                     uint32_t& plays, const volatile bool& stop)
+{
+    const BYTE* d = data.data();
+    const size_t n = data.size();
+    if (n < 13 || (memcmp(d, "GIF87a", 6) != 0 && memcmp(d, "GIF89a", 6) != 0))
+        return false;
+
+    size_t p = 13;
+    if (d[10] & 0x80) p += (size_t)3 << ((d[10] & 7) + 1); // global color table
+
+    size_t begin = 0; // the first packet includes the file header
+    UINT delay = 0;
+    plays = 1; // without a loop extension, play once
+
+    while (p < n && !stop) {
+        BYTE type = d[p++];
+        if (type == 0x21) { // extension
+            if (p >= n) break;
+            BYTE label = d[p++];
+            if (label == 0xF9 && p + 5 <= n && d[p] >= 4) {
+                delay = (d[p + 2] | (d[p + 3] << 8)) * 10;
+            } else if (label == 0xFF && p + 12 <= n && d[p] == 11 &&
+                       (memcmp(d + p + 1, "NETSCAPE2.0", 11) == 0 ||
+                        memcmp(d + p + 1, "ANIMEXTS1.0", 11) == 0)) {
+                size_t q = p + 12;
+                if (q + 4 <= n && d[q] >= 3 && (d[q + 1] & 7) == 1) {
+                    uint32_t repeats = d[q + 2] | (d[q + 3] << 8);
+                    plays = repeats ? repeats + 1 : 0;
+                }
+            }
+            if (!SkipSubBlocks(d, n, p)) break;
+        } else if (type == 0x2C) { // image
+            if (p + 9 > n) break;
+            BYTE packed = d[p + 8];
+            p += 9;
+            if (packed & 0x80) p += (size_t)3 << ((packed & 7) + 1); // local color table
+            if (p >= n) break;
+            ++p; // LZW minimum code size
+            if (!SkipSubBlocks(d, n, p)) {
+                // Keep a truncated first frame, but drop truncated later frames.
+                if (frames.empty()) frames.push_back({ begin, n, delay });
+                break;
+            }
+            frames.push_back({ begin, p, delay });
+            begin = p;
+            delay = 0;
+        } else {
+            break; // trailer or invalid data
+        }
+    }
+    return !stop && !frames.empty();
+}
+
+// Decodes one frame at a time. libavcodec keeps the composited canvas.
+struct GifPlayer {
+    std::shared_ptr<std::vector<BYTE>> data;
+    std::vector<GifFrame> frames;
+    Image canvas; // the most recently decoded frame
+    uint32_t plays = 1; // 0 = forever
+    size_t next = 0; // index of the next frame to decode
+
+    AVCodecContext* context = nullptr;
+    AVPacket* packet = nullptr;
+    AVFrame* frame = nullptr;
+
+    GifPlayer() = default;
+    GifPlayer(const GifPlayer&) = delete;
+    GifPlayer& operator=(const GifPlayer&) = delete;
+
+    ~GifPlayer()
+    {
+        const Codecs& c = GetCodecs();
+        if (frame) c.avFrameFree(&frame);
+        if (packet) c.avPacketFree(&packet);
+        if (context) c.avFreeContext(&context);
+    }
+
+    // Prepares the decoder and decodes frame 0.
+    bool Open(std::shared_ptr<std::vector<BYTE>> bytes, const volatile bool& stop)
+    {
+        const Codecs& c = GetCodecs();
+        if (!c.HasFFmpeg()) return false;
+        data = std::move(bytes);
+        if (!IndexGif(*data, frames, plays, stop)) return false;
+
+        const AVCodec* codec = c.avFindDecoder(AV_CODEC_ID_GIF);
+        if (!codec) return false;
+        context = c.avAllocContext(codec);
+        if (!context) return false;
+        context->thread_count = 1; // one packet in, one frame out
+        if (c.avOpen(context, codec, nullptr) < 0) return false;
+
+        packet = c.avPacketAlloc();
+        frame = c.avFrameAlloc();
+        return packet && frame && Step(stop);
+    }
+
+    // Decodes frame 'next' into the canvas. Frame 0 resets the decoder's canvas.
+    bool Step(const volatile bool& stop)
+    {
+        const Codecs& c = GetCodecs();
+        if (stop || next >= frames.size()) return false;
+
+        const GifFrame& f = frames[next];
+        if (c.avNewPacket(packet, (int)(f.end - f.begin)) < 0) return false; // adds padding
+        memcpy(packet->data, data->data() + f.begin, f.end - f.begin);
+        int sent = c.avSendPacket(context, packet);
+        c.avPacketUnref(packet);
+        if (sent < 0 || c.avReceiveFrame(context, frame) < 0) return false;
+
+        // The GIF decoder outputs BGRA on Windows, so no conversion is needed.
+        bool ok = frame->format == AV_PIX_FMT_BGRA &&
+                  canvas.Allocate(frame->width, frame->height);
+        if (ok) {
+            const size_t row = (size_t)canvas.width * 4;
+            for (int y = 0; y < canvas.height; ++y)
+                memcpy(&canvas.pixels[y * row],
+                       frame->data[0] + (ptrdiff_t)y * frame->linesize[0], row);
+        }
+        c.avFrameUnref(frame);
+        if (!ok) return false;
+
+        FlattenAlpha(canvas);
+        ++next;
+        return !stop;
+    }
+};
+
+// ================================================================ Pictures
+
+struct Picture {
+    Image full; // the image, or frame 0 of an animation
+    Image fit; // downscaled copy; empty if the image already fits
+    std::vector<Image> rest; // animated WebP frames 1..n-1
+    std::vector<UINT> delays; // animated WebP, one per frame, in milliseconds
+    std::shared_ptr<GifPlayer> gif; // set for animated GIFs only
+    uint32_t loops = 0; // 0 = forever
+
+    bool Animated() const { return gif || !rest.empty(); }
+    size_t FrameCount() const { return gif ? gif->frames.size() : rest.size() + 1; }
+    UINT Delay(size_t i) const { return gif ? gif->frames[i].delay : delays[i]; }
+};
+
+// ================================================================ Decoding
+
+// Scale at which the image exactly fits inside a w x h box.
+static double FitScale(const Image& img, int w, int h)
+{
+    return std::min((double)w / img.width, (double)h / img.height);
+}
+
+// Scale at which the image completely covers a w x h box.
+static double CoverScale(const Image& img, int w, int h)
+{
+    return std::max((double)w / img.width, (double)h / img.height);
+}
+
+// Image size at the given scale, rounded, at least 1 x 1.
+static SIZE Scaled(const Image& img, double scale)
+{
+    return { std::max(1L, (LONG)(img.width * scale + 0.5)),
+             std::max(1L, (LONG)(img.height * scale + 0.5)) };
+}
 
 static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img)
 {
@@ -398,12 +519,10 @@ static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img)
     std::unique_ptr<void, int (*)(void*)> tj(c.tjInit(), c.tjDestroy);
     if (!tj) return false;
 
-
     int w = 0, h = 0, sub = 0, space = 0;
     if (c.tjHeader(tj.get(), data.data(), (unsigned long)data.size(),
                    &w, &h, &sub, &space) != 0 || !img.Allocate(w, h))
         return false;
-
 
     bool cmyk = space == 3 || space == 4; // CMYK or YCCK
     if (c.tjDecode(tj.get(), data.data(), (unsigned long)data.size(), img.pixels.data(),
@@ -411,7 +530,6 @@ static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img)
         // Keep images that only raised a warning, such as slightly truncated files.
         if (!c.tjErrorCode || c.tjErrorCode(tj.get()) != 0) return false;
     }
-
 
     if (cmyk) { // assumes the usual inverted (Adobe) CMYK
         for (size_t i = 0; i < img.pixels.size(); i += 4) {
@@ -427,14 +545,12 @@ static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img)
     return true;
 }
 
-
 // Calls png_image_free on every exit path. Calling it twice is harmless.
 struct PngGuard {
     PngImage* png;
     void (*release)(PngImage*);
     ~PngGuard() { release(png); }
 };
-
 
 static bool DecodePng(const std::vector<BYTE>& data, Image& img)
 {
@@ -449,7 +565,6 @@ static bool DecodePng(const std::vector<BYTE>& data, Image& img)
            c.pngFinish(&png, nullptr, img.pixels.data(), 0, nullptr) != 0;
 }
 
-
 static bool DecodeAnimatedWebp(const std::vector<BYTE>& data, Picture& pic,
                                const volatile bool& stop)
 {
@@ -458,18 +573,15 @@ static bool DecodeAnimatedWebp(const std::vector<BYTE>& data, Picture& pic,
         !c.animDelete)
         return false;
 
-
     WebpAnimOptions options = {};
     if (!c.animOptions(&options, kDemuxAbi)) return false;
     options.color_mode = kWebpBgra;
-
 
     WebpData source = { data.data(), data.size() };
     std::unique_ptr<void, void (*)(void*)> dec(c.animNew(&source, &options, kDemuxAbi),
                                                c.animDelete);
     WebpAnimInfo info = {};
     if (!dec || !c.animInfo(dec.get(), &info)) return false;
-
 
     int previous = 0;
     size_t used = 0;
@@ -479,7 +591,6 @@ static bool DecodeAnimatedWebp(const std::vector<BYTE>& data, Picture& pic,
         int timestamp = 0; // time at which this frame ends
         if (!c.animNext(dec.get(), &canvas, &timestamp)) break;
 
-
         Image frame;
         if (!frame.Allocate(info.canvas_width, info.canvas_height)) return false;
         // Very long animations loop over the frames that fit in the budget.
@@ -487,7 +598,6 @@ static bool DecodeAnimatedWebp(const std::vector<BYTE>& data, Picture& pic,
         memcpy(frame.pixels.data(), canvas, frame.pixels.size());
         FlattenAlpha(frame);
         used += frame.pixels.size();
-
 
         int delay = timestamp - previous;
         previous = timestamp;
@@ -498,7 +608,6 @@ static bool DecodeAnimatedWebp(const std::vector<BYTE>& data, Picture& pic,
     pic.loops = info.loop_count;
     return !pic.full.pixels.empty();
 }
-
 
 static bool DecodeWebp(const std::vector<BYTE>& data, Picture& pic, const volatile bool& stop)
 {
@@ -515,185 +624,16 @@ static bool DecodeWebp(const std::vector<BYTE>& data, Picture& pic, const volati
     return DecodeAnimatedWebp(data, pic, stop);
 }
 
-
-// Memory reader for giflib.
-struct GifSource {
-    const BYTE* data;
-    size_t size, pos;
-};
-
-
-static int ReadGif(GifFile* gif, uint8_t* out, int count)
+static bool DecodeGif(const std::shared_ptr<std::vector<BYTE>>& data, Picture& pic,
+                      const volatile bool& stop)
 {
-    GifSource* s = static_cast<GifSource*>(gif->UserData);
-    if (count <= 0) return 0;
-    size_t n = std::min((size_t)count, s->size - s->pos);
-    memcpy(out, s->data + s->pos, n);
-    s->pos += n;
-    return (int)n;
+    auto player = std::make_shared<GifPlayer>();
+    if (!player->Open(data, stop)) return false;
+    pic.full = player->canvas;
+    pic.loops = player->plays;
+    if (player->frames.size() > 1) pic.gif = player;
+    return !stop;
 }
-
-
-struct GifCloser {
-    void operator()(GifFile* gif) const
-    {
-        int error = 0;
-        GetCodecs().gifClose(gif, &error);
-    }
-};
-typedef std::unique_ptr<GifFile, GifCloser> GifHandle;
-
-
-// Reads the GIF header. 'source' must outlive the returned handle.
-static GifHandle OpenGif(GifSource& source)
-{
-    const Codecs& c = GetCodecs();
-    if (!c.gifOpen || !c.gifClose) return nullptr;
-    int error = 0;
-    return GifHandle(c.gifOpen(&source, ReadGif, &error));
-}
-
-
-// Decodes frame by frame (not DGifSlurp), so kAnimMB limits memory while decoding.
-static bool DecodeGif(const std::vector<BYTE>& data, Picture& pic, const volatile bool& stop)
-{
-    const Codecs& c = GetCodecs();
-    if (!c.gifRecord || !c.gifImageDesc || !c.gifLine || !c.gifExtension ||
-        !c.gifExtensionNext)
-        return false;
-
-
-    GifSource source = { data.data(), data.size(), 0 };
-    GifHandle gif = OpenGif(source);
-    Image canvas; // starts fully transparent
-    if (!gif || !canvas.Allocate(gif->SWidth, gif->SHeight)) return false;
-
-
-    UINT delay = 100;
-    int transparent = -1, disposal = 0;
-    uint32_t plays = 1; // without a loop extension, play once
-    size_t used = 0;
-
-
-    while (!stop) {
-        int type = 0;
-        if (!c.gifRecord(gif.get(), &type) || type == kGifTerminate) break;
-
-
-        if (type == kGifExtension) {
-            int code = 0;
-            uint8_t* block = nullptr; // block[0] is the length
-            if (!c.gifExtension(gif.get(), &code, &block)) break;
-
-
-            bool looping = false;
-            if (block && code == 0xF9 && block[0] >= 4) { // graphics control
-                disposal = (block[1] >> 2) & 7;
-                int ms = (block[2] | (block[3] << 8)) * 10;
-                delay = ms > 10 ? (UINT)ms : 100u;
-                transparent = (block[1] & 1) ? block[4] : -1;
-            } else if (block && code == 0xFF && block[0] >= 11) { // application
-                looping = memcmp(block + 1, "NETSCAPE2.0", 11) == 0 ||
-                          memcmp(block + 1, "ANIMEXTS1.0", 11) == 0;
-            }
-
-
-            bool ok = true;
-            while (block) {
-                if (!c.gifExtensionNext(gif.get(), &block)) {
-                    ok = false;
-                    break;
-                }
-                if (looping && block && block[0] >= 3 && (block[1] & 7) == 1) {
-                    uint32_t repeats = block[2] | (block[3] << 8);
-                    plays = repeats ? repeats + 1 : 0;
-                }
-            }
-            if (!ok) break;
-            continue;
-        }
-        if (type != kGifImage) break;
-
-
-        const size_t bytes = canvas.pixels.size();
-        if (used && used + bytes > (kAnimMB << 20)) break;
-        if (!c.gifImageDesc(gif.get())) break;
-
-
-        const GifImageDesc d = gif->Image;
-        const GifColorMap* map = d.ColorMap ? d.ColorMap : gif->SColorMap;
-        if (!map || !map->Colors || d.Width <= 0 || d.Height <= 0 ||
-            (long long)d.Width * d.Height > 100000000LL)
-            break;
-
-
-        std::vector<BYTE> previous;
-        if (disposal == 3) previous = canvas.pixels;
-
-
-        static const int start[] = { 0, 4, 2, 1 }, step[] = { 8, 8, 4, 2 };
-        std::vector<uint8_t> line((size_t)d.Width);
-        int pass = 0, y = 0, rows = 0;
-        for (; rows < d.Height; ++rows) {
-            if (stop) return false;
-            if (!c.gifLine(gif.get(), line.data(), d.Width)) break;
-
-
-            int row = d.Top + y;
-            if (row >= 0 && row < canvas.height) {
-                for (int x = 0; x < d.Width && d.Left + x < canvas.width; ++x) {
-                    int index = line[x];
-                    if (index == transparent || index >= map->ColorCount) continue;
-                    BYTE* p = &canvas.pixels[((size_t)row * canvas.width + d.Left + x) * 4];
-                    p[0] = map->Colors[index].blue;
-                    p[1] = map->Colors[index].green;
-                    p[2] = map->Colors[index].red;
-                    p[3] = 255;
-                }
-            }
-
-
-            if (!d.Interlace) {
-                ++y;
-            } else {
-                y += step[pass];
-                while (y >= d.Height && pass < 3) y = start[++pass];
-            }
-        }
-
-
-        // Keep a truncated first frame, but drop truncated later frames.
-        const bool complete = rows == d.Height;
-        if (!complete && (rows == 0 || !pic.full.pixels.empty())) break;
-
-
-        Image frame = canvas;
-        FlattenAlpha(frame);
-        used += bytes;
-        pic.delays.push_back(delay);
-        if (pic.full.pixels.empty()) pic.full = std::move(frame);
-        else pic.rest.push_back(std::move(frame));
-        if (!complete) break;
-
-
-        if (disposal == 2) { // clear the frame's area
-            for (int row = d.Top; row < std::min(d.Top + d.Height, canvas.height); ++row) {
-                int width = std::min(d.Width, canvas.width - d.Left);
-                if (width > 0)
-                    memset(&canvas.pixels[((size_t)row * canvas.width + d.Left) * 4], 0,
-                           (size_t)width * 4);
-            }
-        } else if (disposal == 3) { // restore what was there before
-            canvas.pixels.swap(previous);
-        }
-        delay = 100;
-        transparent = -1;
-        disposal = 0;
-    }
-    pic.loops = plays;
-    return !stop && !pic.full.pixels.empty();
-}
-
 
 static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
 {
@@ -702,12 +642,10 @@ static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
         !c.jxlCloseInput || !c.jxlProcess || !c.jxlGetInfo || !c.jxlOutSize || !c.jxlSetOut)
         return false;
 
-
     // Declared before the decoder, so it is destroyed after it.
     std::unique_ptr<void, void (*)(void*)> runner(nullptr, c.jxlRunnerDestroy);
     std::unique_ptr<void, void (*)(void*)> dec(c.jxlCreate(nullptr), c.jxlDestroy);
     if (!dec) return false;
-
 
     if (c.jxlSetRunner && c.jxlRunner && c.jxlRunnerCreate && c.jxlRunnerDestroy &&
         c.jxlThreads) {
@@ -715,13 +653,11 @@ static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
         if (runner) c.jxlSetRunner(dec.get(), c.jxlRunner, runner.get());
     }
 
-
     const JxlFormat format = { 4, 2 /* uint8 */, 0, 0 };
     if (c.jxlSubscribe(dec.get(), 0x40 | 0x1000) != 0 ||
         c.jxlSetInput(dec.get(), data.data(), data.size()) != 0)
         return false;
     c.jxlCloseInput(dec.get());
-
 
     for (;;) {
         int status = c.jxlProcess(dec.get());
@@ -745,7 +681,6 @@ static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
     return true;
 }
 
-
 // Area-averaging downscale. Requires dst to be no larger than src in either direction.
 // Horizontally, a source pixel is dst.width units wide and a destination pixel
 // src.width units wide (likewise vertically), so all weights are exact integers.
@@ -757,10 +692,8 @@ static bool Downscale(const Image& src, Image& dst, const volatile bool& stop)
     std::vector<uint64_t> sum((size_t)dw * 4, 0);
     size_t dy = 0;
 
-
     for (uint64_t sy = 0; sy < sh; ++sy) {
         if (stop) return false;
-
 
         std::fill(row.begin(), row.end(), 0u);
         const BYTE* p = &src.pixels[(size_t)(sy * sw * 4)];
@@ -776,7 +709,6 @@ static bool Downscale(const Image& src, Image& dst, const volatile bool& stop)
                     for (int k = 0; k < 4; ++k) row[dx * 4 + k] += p[k] * second;
             }
         }
-
 
         uint64_t begin = sy * dh, end = begin + dh, edge = (dy + 1) * sh;
         uint64_t first = std::min(end, edge) - begin;
@@ -794,34 +726,31 @@ static bool Downscale(const Image& src, Image& dst, const volatile bool& stop)
     return true;
 }
 
-
 static void Shrink(Picture& pic, int boxW, int boxH, const volatile bool& stop)
 {
-    if (!pic.rest.empty()) return; // animations are drawn from the full frames
+    if (pic.Animated()) return; // animations are drawn from the full frames
     const Image& src = pic.full;
     double scale = FitScale(src, boxW, boxH);
     if (scale >= 1.0) return;
     SIZE size = Scaled(src, scale);
 
-
     if (!pic.fit.Allocate(size.cx, size.cy) || !Downscale(src, pic.fit, stop))
         pic.fit = Image();
 }
 
-
-static bool Decode(const std::vector<BYTE>& data, Picture& pic, const volatile bool& stop)
+static bool Decode(const std::shared_ptr<std::vector<BYTE>>& bytes, Picture& pic,
+                   const volatile bool& stop)
 {
+    const std::vector<BYTE>& data = *bytes;
     if (data.size() < 12) return false;
     const BYTE* d = data.data();
-
 
     if (d[0] == 0xFF && d[1] == 0xD8)
         return DecodeJpeg(data, pic.full);
     if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0)
         return DecodeWebp(data, pic, stop);
     if (memcmp(d, "GIF8", 4) == 0)
-        return DecodeGif(data, pic, stop); // flattens each frame itself
-
+        return DecodeGif(bytes, pic, stop); // flattens each frame itself
 
     bool ok = false;
     if (memcmp(d, "\x89PNG", 4) == 0)
@@ -832,13 +761,10 @@ static bool Decode(const std::vector<BYTE>& data, Picture& pic, const volatile b
     return ok;
 }
 
-
 // ================================================================ 7-Zip interfaces
-
 
 #define SEVENZIP_IID(name, group, id) \
     static const GUID name = { 0x23170f69, 0x40c1, 0x278a, { 0, 0, 0, group, 0, id, 0, 0 } }
-
 
 SEVENZIP_IID(IID_SeqInStream, 3, 0x01);
 SEVENZIP_IID(IID_SeqOutStream, 3, 0x02);
@@ -846,7 +772,6 @@ SEVENZIP_IID(IID_InStream_, 3, 0x03);
 SEVENZIP_IID(IID_Progress_, 0, 0x05);
 SEVENZIP_IID(IID_InArchive_, 6, 0x60);
 SEVENZIP_IID(IID_ExtractCallback_, 6, 0x20);
-
 
 struct ISeqInStream : IUnknown {
     STDMETHOD(Read)(void* data, UINT32 size, UINT32* processed) = 0;
@@ -880,7 +805,6 @@ struct IInArchive_ : IUnknown {
     STDMETHOD(GetArchivePropertyInfo)(UINT32 i, BSTR* name, PROPID* id, VARTYPE* type) = 0;
 };
 
-
 template <class I>
 struct ComObject : I {
     LONG refs = 1;
@@ -904,7 +828,6 @@ struct ComObject : I {
         return n;
     }
 };
-
 
 struct FileStream : ComObject<IInStream_> {
     HANDLE file;
@@ -933,7 +856,6 @@ struct FileStream : ComObject<IInStream_> {
     }
 };
 
-
 struct MemoryStream : ComObject<ISeqOutStream> {
     std::vector<BYTE> data;
     bool Supports(REFIID iid) override { return iid == IID_SeqOutStream; }
@@ -948,12 +870,9 @@ struct MemoryStream : ComObject<ISeqOutStream> {
     }
 };
 
-
 // ================================================================ ZIP archive
 
-
 typedef HRESULT(WINAPI* CreateObjectFn)(const GUID*, const GUID*, void**);
-
 
 static CreateObjectFn LoadSevenZip()
 {
@@ -962,17 +881,14 @@ static CreateObjectFn LoadSevenZip()
     return fn;
 }
 
-
 struct Entry {
     UINT32 index;
     std::wstring name;
 };
 
-
 struct Archive {
     IInArchive_* handler = nullptr;
     std::vector<Entry> pages;
-
 
     ~Archive()
     {
@@ -982,19 +898,16 @@ struct Archive {
         }
     }
 
-
     bool Open(const wchar_t* path)
     {
         if (!IsZip(path)) return false;
         static CreateObjectFn create = LoadSevenZip();
         if (!create) return false;
 
-
         const GUID clsid = { 0x23170f69, 0x40c1, 0x278a,
                              { 0x10, 0, 0, 0x01, 0x10, 0x01, 0, 0 } };
         if (create(&clsid, &IID_InArchive_, reinterpret_cast<void**>(&handler)) != S_OK)
             return false;
-
 
         FileStream* stream = new FileStream(path);
         const UINT64 maxCheck = 1 << 23;
@@ -1002,7 +915,6 @@ struct Archive {
                   handler->Open(stream, &maxCheck, nullptr) == S_OK;
         stream->Release();
         if (!ok) return false;
-
 
         UINT32 count = 0;
         handler->GetNumberOfItems(&count);
@@ -1024,16 +936,13 @@ struct Archive {
     }
 };
 
-
 // ================================================================ Dimension probe
-
 
 // Extracts a single entry into memory, without needing a Session.
 struct ProbeExtractor : ComObject<IExtractCallback_> {
     UINT32 target;
     MemoryStream* out;
     INT32 result = -1;
-
 
     explicit ProbeExtractor(UINT32 index) : target(index), out(new MemoryStream) {}
     ~ProbeExtractor() override { out->Release(); }
@@ -1060,7 +969,6 @@ struct ProbeExtractor : ComObject<IExtractCallback_> {
     }
 };
 
-
 static bool ProbeJpeg(const std::vector<BYTE>& data, long long& w, long long& h)
 {
     const Codecs& c = GetCodecs();
@@ -1076,7 +984,6 @@ static bool ProbeJpeg(const std::vector<BYTE>& data, long long& w, long long& h)
     return ok;
 }
 
-
 static bool ProbePng(const std::vector<BYTE>& data, long long& w, long long& h)
 {
     const Codecs& c = GetCodecs();
@@ -1090,7 +997,6 @@ static bool ProbePng(const std::vector<BYTE>& data, long long& w, long long& h)
     return true;
 }
 
-
 static bool ProbeWebp(const std::vector<BYTE>& data, long long& w, long long& h)
 {
     const Codecs& c = GetCodecs();
@@ -1102,17 +1008,16 @@ static bool ProbeWebp(const std::vector<BYTE>& data, long long& w, long long& h)
     return true;
 }
 
-
+// Lets libavcodec decode frame 0 and reports its size.
 static bool ProbeGif(const std::vector<BYTE>& data, long long& w, long long& h)
 {
-    GifSource source = { data.data(), data.size(), 0 };
-    GifHandle gif = OpenGif(source);
-    if (!gif) return false;
-    w = gif->SWidth;
-    h = gif->SHeight;
+    const volatile bool stop = false;
+    GifPlayer player;
+    if (!player.Open(std::make_shared<std::vector<BYTE>>(data), stop)) return false;
+    w = player.canvas.width;
+    h = player.canvas.height;
     return true;
 }
-
 
 static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
 {
@@ -1122,7 +1027,6 @@ static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
         return false;
     void* dec = c.jxlCreate(nullptr);
     if (!dec) return false;
-
 
     bool ok = false;
     if (c.jxlSubscribe(dec, 0x40) == 0 &&
@@ -1139,12 +1043,10 @@ static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
     return ok;
 }
 
-
-// Reads the image size from encoded data without decoding any pixels.
+// Reads the image size from encoded data.
 static bool ProbeData(const std::vector<BYTE>& data, SIZE& size)
 {
     if (data.size() < 12) return false;
-
 
     const BYTE* d = data.data();
     long long w = 0, h = 0;
@@ -1160,18 +1062,15 @@ static bool ProbeData(const std::vector<BYTE>& data, SIZE& size)
     else if ((d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0)
         ok = ProbeJxl(data, w, h);
 
-
     if (!ok || w <= 0 || h <= 0 || w > 65535 || h > 65535) return false;
     size = { (LONG)w, (LONG)h };
     return true;
 }
 
-
 // Size of the first sorted image in an archive.
 static bool ProbeDimensions(Archive& archive, SIZE& size)
 {
     if (!archive.handler || archive.pages.empty()) return false;
-
 
     UINT32 index = archive.pages[0].index;
     ProbeExtractor* callback = new ProbeExtractor(index);
@@ -1182,7 +1081,6 @@ static bool ProbeDimensions(Archive& archive, SIZE& size)
     return ProbeData(data, size);
 }
 
-
 // Size of a standalone image. Usually only the start of the file is needed.
 static bool ProbeFile(const wchar_t* path, SIZE& size)
 {
@@ -1191,22 +1089,18 @@ static bool ProbeFile(const wchar_t* path, SIZE& size)
     if (total <= 0 || total > (long long)kMaxFileBytes) return false;
     if (ProbeData(data, size)) return true;
 
-
     // Large metadata blocks can push the dimensions past the first read.
     return total > (long long)data.size() &&
            ReadStart(path, data, kMaxFileBytes) > 0 && ProbeData(data, size);
 }
 
-
 // ================================================================ Background loading
-
 
 struct Slot {
     std::shared_ptr<std::vector<BYTE>> bytes;
     std::shared_ptr<Picture> picture;
     bool busy = false, failed = false;
 };
-
 
 struct Session {
     Archive archive; // unused for a standalone image
@@ -1219,7 +1113,6 @@ struct Session {
     size_t want = 0, stored = 0;
     int boxW = 1, boxH = 1;
     volatile bool stop = false;
-
 
     Session()
     {
@@ -1239,14 +1132,12 @@ struct Session {
         DeleteCriticalSection(&cs);
     }
 
-
     // True for pages in the cache window: want - 1 .. want + 2.
     bool Near(size_t p) const
     {
         long long delta = (long long)p - (long long)want;
         return delta >= -1 && delta <= 2;
     }
-
 
     // First page of the window, most urgent first, that matches; slots.size() if none.
     template <class Pred>
@@ -1259,12 +1150,10 @@ struct Session {
         return slots.size();
     }
 
-
     const std::wstring& Name(size_t page) const
     {
         return archive.pages.empty() ? single : archive.pages[page].name;
     }
-
 
     void SetBox(SIZE box)
     {
@@ -1273,7 +1162,6 @@ struct Session {
         boxH = std::max(1, (int)box.cy);
         LeaveCriticalSection(&cs);
     }
-
 
     void Deliver(size_t page, std::vector<BYTE>& data, bool ok)
     {
@@ -1290,11 +1178,9 @@ struct Session {
         WakeAllConditionVariable(&cv);
     }
 
-
     void Extract(size_t page);
     void ExtractLoop();
     void DecodeLoop();
-
 
     static DWORD WINAPI ExtractThread(void* p)
     {
@@ -1306,7 +1192,6 @@ struct Session {
         static_cast<Session*>(p)->DecodeLoop();
         return 0;
     }
-
 
     bool Open(const wchar_t* path, HWND window, SIZE box)
     {
@@ -1322,7 +1207,6 @@ struct Session {
             single = PathFindFileNameW(path);
         }
 
-
         GetCodecs();
         hwnd = window;
         SetBox(box);
@@ -1331,7 +1215,6 @@ struct Session {
             stored = file->size();
             slots[0].bytes = file;
         }
-
 
         int decoders = 1;
         if (zip) {
@@ -1345,7 +1228,6 @@ struct Session {
         return true;
     }
 
-
     std::shared_ptr<Picture> Request(size_t page)
     {
         EnterCriticalSection(&cs);
@@ -1358,7 +1240,6 @@ struct Session {
         return result;
     }
 
-
     std::shared_ptr<Picture> Wait(size_t page)
     {
         EnterCriticalSection(&cs);
@@ -1370,13 +1251,11 @@ struct Session {
     }
 };
 
-
 struct Extractor : ComObject<IExtractCallback_> {
     Session* session;
     UINT32 target;
     size_t page;
     MemoryStream* out = nullptr;
-
 
     Extractor(Session* s, UINT32 index, size_t p) : session(s), target(index), page(p) {}
     ~Extractor() override { if (out) out->Release(); }
@@ -1409,7 +1288,6 @@ struct Extractor : ComObject<IExtractCallback_> {
     }
 };
 
-
 void Session::Extract(size_t page)
 {
     UINT32 index = archive.pages[page].index;
@@ -1417,7 +1295,6 @@ void Session::Extract(size_t page)
     archive.handler->Extract(&index, 1, 0, callback);
     callback->Release();
 }
-
 
 void Session::ExtractLoop()
 {
@@ -1437,9 +1314,7 @@ void Session::ExtractLoop()
         }
         LeaveCriticalSection(&cs);
 
-
         Extract(page);
-
 
         EnterCriticalSection(&cs);
         if (!stop && !slots[page].bytes && Near(page)) slots[page].failed = true;
@@ -1447,7 +1322,6 @@ void Session::ExtractLoop()
         WakeAllConditionVariable(&cv);
     }
 }
-
 
 void Session::DecodeLoop()
 {
@@ -1465,18 +1339,16 @@ void Session::DecodeLoop()
         int w = boxW, h = boxH;
         LeaveCriticalSection(&cs);
 
-
         std::shared_ptr<Picture> picture;
         try {
             picture = std::make_shared<Picture>();
-            if (Decode(*bytes, *picture, stop))
+            if (Decode(bytes, *picture, stop))
                 Shrink(*picture, w, h, stop);
             else
                 picture.reset();
         } catch (...) {
             picture.reset();
         }
-
 
         EnterCriticalSection(&cs);
         slots[page].busy = false;
@@ -1492,9 +1364,7 @@ void Session::DecodeLoop()
     LeaveCriticalSection(&cs);
 }
 
-
 // ================================================================ Viewer
-
 
 struct Viewer {
     std::unique_ptr<Session> session;
@@ -1506,10 +1376,9 @@ struct Viewer {
     POINT last = {};
     HHOOK keys = nullptr; // keyboard interception
 
-
     size_t frame = 0; // current animation frame
     uint32_t played = 0; // completed animation loops
-
+    ULONGLONG due = 0; // when the current frame should end
 
     RECT view = {}; // the fitted image, client coordinates
     bool zooming = false; // true while the button is held
@@ -1517,14 +1386,14 @@ struct Viewer {
     int panX = 0, panY = 0; // zoomed image offset on the screen (never > 0)
 };
 
-
 // The pixels on display right now. Requires v->shown.
 static const Image& Current(const Viewer* v)
 {
     const Picture& pic = *v->shown;
-    return (v->frame == 0 || v->frame > pic.rest.size()) ? pic.full : pic.rest[v->frame - 1];
+    if (v->frame == 0) return pic.full;
+    if (pic.gif) return pic.gif->canvas;
+    return v->frame > pic.rest.size() ? pic.full : pic.rest[v->frame - 1];
 }
-
 
 static MONITORINFO Monitor(HWND hwnd)
 {
@@ -1533,7 +1402,6 @@ static MONITORINFO Monitor(HWND hwnd)
     GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
     return mi;
 }
-
 
 // The area pages are pre-scaled for: the client area, or the monitor if still empty.
 static SIZE Box(HWND hwnd)
@@ -1544,9 +1412,7 @@ static SIZE Box(HWND hwnd)
     return { Width(rc), Height(rc) };
 }
 
-
 // ================================================================ Drawing
-
 
 // Centers the image in the client area, shrinking it if needed but never enlarging.
 static RECT FitRect(const RECT& client, const Image& img)
@@ -1555,7 +1421,6 @@ static RECT FitRect(const RECT& client, const Image& img)
     LONG x = (client.right - s.cx) / 2, y = (client.bottom - s.cy) / 2;
     return { x, y, x + s.cx, y + s.cy };
 }
-
 
 // Recalculates the fitted image box for the current image and client size.
 static void LockView(HWND hwnd, Viewer* v)
@@ -1566,7 +1431,6 @@ static void LockView(HWND hwnd, Viewer* v)
     GetClientRect(hwnd, &rc);
     if (!IsRectEmpty(&rc)) v->view = FitRect(rc, v->shown->full);
 }
-
 
 static BITMAPINFO DibInfo(int width, int height)
 {
@@ -1579,22 +1443,20 @@ static BITMAPINFO DibInfo(int width, int height)
     return bi;
 }
 
-
-static void Draw(HDC dc, const Image& img, const RECT& dst)
+// 'fast' trades scaling quality for speed during GIF playback.
+static void Draw(HDC dc, const Image& img, const RECT& dst, bool fast)
 {
     BITMAPINFO bi = DibInfo(img.width, img.height);
     int w = Width(dst), h = Height(dst);
     bool exact = w == img.width && h == img.height;
-    SetStretchBltMode(dc, exact ? COLORONCOLOR : HALFTONE);
+    SetStretchBltMode(dc, exact || fast ? COLORONCOLOR : HALFTONE);
     SetBrushOrgEx(dc, 0, 0, nullptr);
     StretchDIBits(dc, dst.left, dst.top, w, h, 0, 0, img.width, img.height,
                   img.pixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
 }
 
-
 typedef BOOL(WINAPI* AlphaBlendFn)(HDC, int, int, int, int, HDC, int, int, int, int,
                                    BLENDFUNCTION);
-
 
 // Loaded at run time, so msimg32 is not needed on the linker command line.
 static AlphaBlendFn LoadAlphaBlend()
@@ -1605,13 +1467,11 @@ static AlphaBlendFn LoadAlphaBlend()
     return fn;
 }
 
-
 // Darkens an area with 50% transparent black.
 static void ShadeRect(HDC dc, const RECT& box)
 {
     static AlphaBlendFn blend = LoadAlphaBlend();
     bool done = false;
-
 
     if (blend) {
         HDC source = CreateCompatibleDC(dc);
@@ -1633,13 +1493,11 @@ static void ShadeRect(HDC dc, const RECT& box)
     if (!done) FillRect(dc, &box, (HBRUSH)GetStockObject(BLACK_BRUSH));
 }
 
-
 // Bottom of the part of the window that is really visible, in client coordinates.
 // This asks the window's own DC: the paint buffer knows nothing about clipping.
 static LONG VisibleBottom(HWND hwnd, const RECT& client)
 {
     LONG bottom = client.bottom;
-
 
     HDC window = GetDC(hwnd);
     if (window) {
@@ -1650,16 +1508,13 @@ static LONG VisibleBottom(HWND hwnd, const RECT& client)
         ReleaseDC(hwnd, window);
     }
 
-
     // The window may also hang below the edge of the monitor.
     RECT screen = Monitor(hwnd).rcMonitor;
     MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&screen), 2);
     bottom = std::min(bottom, screen.bottom);
 
-
     return bottom > client.top ? bottom : client.bottom;
 }
-
 
 // Shows error messages for any file, and the page number for ZIP archives only.
 static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
@@ -1670,7 +1525,6 @@ static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
                std::to_wstring(v->session->slots.size());
     if (text.empty()) return;
 
-
     NONCLIENTMETRICSW metrics = {};
     metrics.cbSize = sizeof(metrics);
     HFONT font = nullptr;
@@ -1678,17 +1532,14 @@ static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
         font = CreateFontIndirectW(&metrics.lfMessageFont);
     HGDIOBJ old = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
 
-
     // Padding follows the active font, so it scales with DPI and system text size.
     TEXTMETRICW tm = {};
     GetTextMetricsW(dc, &tm);
     int padX = std::max(1L, tm.tmAveCharWidth);
     int padY = std::max<long>(2, tm.tmDescent);
 
-
     RECT measured = {};
     DrawTextW(dc, text.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-
 
     // Centered, flush with the visible bottom edge, and never larger than that area.
     int w = std::min(Width(measured) + padX * 2, Width(rc));
@@ -1699,9 +1550,7 @@ static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
     box.bottom = rc.bottom;
     box.top = box.bottom - h;
 
-
     ShadeRect(dc, box);
-
 
     RECT inner = box;
     if (w > padX * 2) InflateRect(&inner, -padX, 0);
@@ -1711,11 +1560,9 @@ static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SetBkMode(dc, oldMode);
 
-
     SelectObject(dc, old);
     if (font) DeleteObject(font);
 }
-
 
 static void Paint(HWND hwnd, Viewer* v)
 {
@@ -1729,18 +1576,16 @@ static void Paint(HWND hwnd, Viewer* v)
         HGDIOBJ old = SelectObject(dc, buffer);
         FillRect(dc, &rc, GetSysColorBrush(kBackColor));
 
-
         if (v->shown && !IsRectEmpty(&v->view)) {
             const Image& fit = v->shown->fit;
             // The pre-scaled copy holds frame 0 only, so animations skip it.
-            bool useFit = v->shown->rest.empty() && !fit.pixels.empty() &&
+            bool useFit = !v->shown->Animated() && !fit.pixels.empty() &&
                           fit.width >= Width(v->view);
-            Draw(dc, useFit ? fit : Current(v), v->view);
+            Draw(dc, useFit ? fit : Current(v), v->view, v->shown->gif != nullptr);
         }
         RECT area = rc;
         area.bottom = VisibleBottom(hwnd, rc);
         DrawCounter(dc, area, v);
-
 
         BitBlt(screen, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
         SelectObject(dc, old);
@@ -1750,9 +1595,7 @@ static void Paint(HWND hwnd, Viewer* v)
     EndPaint(hwnd, &ps);
 }
 
-
 // ================================================================ Fullscreen zoom
-
 
 // The image covers the whole overlay, so no background fill is needed.
 // Scales straight from the decoded pixels; COLORONCOLOR keeps panning fast.
@@ -1775,7 +1618,6 @@ static void PaintZoom(HWND zoom, Viewer* v)
     EndPaint(zoom, &ps);
 }
 
-
 // Maps the cursor position on the screen to the zoomed image offset.
 // force repaints even if the offset is unchanged (new zoom or new page).
 static void UpdateZoom(Viewer* v, bool force = false)
@@ -1785,10 +1627,8 @@ static void UpdateZoom(Viewer* v, bool force = false)
     GetWindowRect(v->zoom, &screen); // the monitor rectangle it was created with
     if (IsRectEmpty(&screen)) return;
 
-
     const Image& img = v->shown->full;
     SIZE s = Scaled(img, CoverScale(img, Width(screen), Height(screen)));
-
 
     POINT p;
     GetCursorPos(&p);
@@ -1799,7 +1639,6 @@ static void UpdateZoom(Viewer* v, bool force = false)
     int px = -(int)(tx * std::max(0L, s.cx - Width(screen)) + 0.5);
     int py = -(int)(ty * std::max(0L, s.cy - Height(screen)) + 0.5);
 
-
     if (force || px != v->panX || py != v->panY) {
         v->panX = px;
         v->panY = py;
@@ -1807,7 +1646,6 @@ static void UpdateZoom(Viewer* v, bool force = false)
         UpdateWindow(v->zoom);
     }
 }
-
 
 static LRESULT CALLBACK ZoomProc(HWND zoom, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -1819,30 +1657,24 @@ static LRESULT CALLBACK ZoomProc(HWND zoom, UINT msg, WPARAM wp, LPARAM lp)
         return DefWindowProcW(zoom, msg, wp, lp);
     }
 
-
     HWND viewer = reinterpret_cast<HWND>(GetWindowLongPtrW(zoom, GWLP_USERDATA));
     Viewer* v = viewer
         ? reinterpret_cast<Viewer*>(GetWindowLongPtrW(viewer, GWLP_USERDATA)) : nullptr;
-
 
     switch (msg) {
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
 
-
     case WM_MOUSEWHEEL:
         if (viewer) return SendMessageW(viewer, msg, wp, lp);
         break;
 
-
     case WM_ERASEBKGND:
         return 1;
-
 
     case WM_PAINT:
         PaintZoom(zoom, v);
         return 0;
-
 
     case WM_NCDESTROY:
         // Also covers Windows destroying the overlay along with its owner.
@@ -1851,7 +1683,6 @@ static LRESULT CALLBACK ZoomProc(HWND zoom, UINT msg, WPARAM wp, LPARAM lp)
     }
     return DefWindowProcW(zoom, msg, wp, lp);
 }
-
 
 static void EndZoom(HWND hwnd, Viewer* v)
 {
@@ -1865,21 +1696,17 @@ static void EndZoom(HWND hwnd, Viewer* v)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-
 static void BeginZoom(HWND hwnd, Viewer* v)
 {
     if (v->zooming || !v->shown) return;
-
 
     POINT p;
     GetCursorPos(&p);
     ScreenToClient(hwnd, &p);
     if (!PtInRect(&v->view, p)) return; // click was beside the image
 
-
     HWND root = GetAncestor(hwnd, GA_ROOT);
     if (GetForegroundWindow() != root) SetForegroundWindow(root);
-
 
     RECT screen = Monitor(hwnd).rcMonitor;
     v->zoom = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -1888,44 +1715,57 @@ static void BeginZoom(HWND hwnd, Viewer* v)
                               root, nullptr, g_module, hwnd);
     if (!v->zoom) return;
 
-
     v->zooming = true;
     SetCapture(hwnd);
     ShowWindow(v->zoom, SW_SHOWNOACTIVATE);
     UpdateZoom(v, true);
 }
 
-
 // ================================================================ Animation
 
+// Schedules against a running deadline, so decode time does not slow playback.
+static void ScheduleFrame(HWND hwnd, Viewer* v, UINT delay)
+{
+    ULONGLONG now = GetTickCount64();
+    v->due += delay;
+    if (v->due + 500 < now) v->due = now; // do not race to catch up after a stall
+    SetTimer(hwnd, kAnimTimer, v->due > now ? (UINT)(v->due - now) : 0, nullptr);
+}
 
 static void StartAnimation(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
     v->frame = 0;
     v->played = 0;
-    if (v->shown && !v->shown->rest.empty())
-        SetTimer(hwnd, kAnimTimer, v->shown->delays[0], nullptr);
-}
+    if (!v->shown || !v->shown->Animated() || !v->session) return;
 
+    // A cached GIF may have been played before, so rewind its decoder.
+    GifPlayer* gif = v->shown->gif.get();
+    if (gif && gif->next != 1) {
+        gif->next = 0;
+        if (!gif->Step(v->session->stop)) return;
+    }
+    v->due = GetTickCount64();
+    ScheduleFrame(hwnd, v, v->shown->Delay(0));
+}
 
 static void NextFrame(HWND hwnd, Viewer* v)
 {
-    if (!v->shown || v->shown->rest.empty()) {
-        KillTimer(hwnd, kAnimTimer);
-        return;
-    }
-    const Picture& pic = *v->shown;
+    KillTimer(hwnd, kAnimTimer);
+    if (!v->shown || !v->shown->Animated() || !v->session) return;
+
+    Picture& pic = *v->shown;
     size_t next = v->frame + 1;
-    if (next > pic.rest.size()) {
-        if (pic.loops && ++v->played >= pic.loops) {
-            KillTimer(hwnd, kAnimTimer); // stay on the last frame
-            return;
-        }
+    if (next >= pic.FrameCount()) {
+        if (pic.loops && ++v->played >= pic.loops) return; // stay on the last frame
         next = 0;
     }
+    if (pic.gif) {
+        if (next == 0) pic.gif->next = 0;
+        if (!pic.gif->Step(v->session->stop)) return;
+    }
     v->frame = next;
-    SetTimer(hwnd, kAnimTimer, pic.delays[next], nullptr);
+    ScheduleFrame(hwnd, v, pic.Delay(next));
     InvalidateRect(hwnd, nullptr, FALSE);
     if (v->zoom) {
         InvalidateRect(v->zoom, nullptr, FALSE);
@@ -1933,9 +1773,7 @@ static void NextFrame(HWND hwnd, Viewer* v)
     }
 }
 
-
 // ================================================================ Pages
-
 
 // Shows the counter, or keeps it up. Repaints only when it was hidden.
 static void ShowCounter(HWND hwnd, Viewer* v)
@@ -1946,7 +1784,6 @@ static void ShowCounter(HWND hwnd, Viewer* v)
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 }
-
 
 // Tells Opus the image size changed, so it can resize the viewer window.
 static void NotifySize(HWND hwnd, Viewer* v)
@@ -1960,13 +1797,11 @@ static void NotifySize(HWND hwnd, Viewer* v)
     SendMessageW(GetParent(hwnd), WM_NOTIFY, nm.hdr.idFrom, reinterpret_cast<LPARAM>(&nm));
 }
 
-
 static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
 {
     // Drop everything that belonged to the previous image before switching.
     SetRectEmpty(&v->view);
     v->panX = v->panY = 0;
-
 
     v->shown = picture;
     v->message.clear();
@@ -1977,7 +1812,6 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
 }
-
 
 static void GoTo(HWND hwnd, Viewer* v, long long page)
 {
@@ -1995,12 +1829,10 @@ static void GoTo(HWND hwnd, Viewer* v, long long page)
     }
 }
 
-
 // Moves by pages. Stepping past either end asks Opus for the neighbouring file.
 static void StepPage(HWND hwnd, Viewer* v, long long step)
 {
     if (!v->session || step == 0) return;
-
 
     if (step < 0 ? v->page == 0 : v->page + 1 >= v->session->slots.size()) {
         v->wheel = 0;
@@ -2011,7 +1843,6 @@ static void StepPage(HWND hwnd, Viewer* v, long long step)
     GoTo(hwnd, v, (long long)v->page + step);
     ShowCounter(hwnd, v);
 }
-
 
 // Returns false only when nothing is open, so Opus can handle the wheel.
 static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
@@ -2024,12 +1855,10 @@ static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
     return true;
 }
 
-
 // False leaves the key (Space included) to Opus / QuickShow.
 static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key)
 {
     if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 || !v->session) return false;
-
 
     switch (key) {
     case VK_ESCAPE:
@@ -2055,9 +1884,7 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key)
     }
 }
 
-
 // ================================================================ Keyboard hook
-
 
 // Finds the plugin viewer that a key message belongs to.
 static HWND ViewerFor(HWND target)
@@ -2070,13 +1897,11 @@ static HWND ViewerFor(HWND target)
         return reinterpret_cast<HWND>(GetWindowLongPtrW(target, GWLP_USERDATA));
     if (lstrcmpiW(cls, L"Edit") == 0) return nullptr;
 
-
     HWND root = GetAncestor(target, GA_ROOT);
     GetClassNameW(root, cls, 64);
     if (lstrcmpiW(cls, L"dopus.viewpicframe") != 0) return nullptr;
     return FindWindowExW(root, nullptr, kClass, nullptr);
 }
-
 
 // Sees key presses before Opus turns them into its own shortcuts.
 static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
@@ -2095,9 +1920,7 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 
-
 // ================================================================ Loading
-
 
 static void Clear(HWND hwnd, Viewer* v)
 {
@@ -2114,7 +1937,6 @@ static void Clear(HWND hwnd, Viewer* v)
     v->counter = false;
     v->message.clear();
 }
-
 
 static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
 {
@@ -2139,9 +1961,7 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     return TRUE;
 }
 
-
 // ================================================================ Viewer window
-
 
 static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -2152,17 +1972,14 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (!v) return DefWindowProcW(hwnd, msg, wp, lp);
 
-
     switch (msg) {
     case WM_CREATE:
         GetCursorPos(&v->last);
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
         return 0;
 
-
     case DVPLUGINMSG_LOADW:
         return Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
-
 
     case kTurnFile: {
         // Opus may load another file or destroy this window during the call,
@@ -2172,7 +1989,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                      reinterpret_cast<LPARAM>(&nmh));
         return 0;
     }
-
 
     case kPageReady: {
         if (!v->session || wp != v->page) return 0;
@@ -2194,7 +2010,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
-
     case DVPLUGINMSG_GETIMAGEINFOW: {
         VIEWERPLUGINFILEINFOW* info = reinterpret_cast<VIEWERPLUGINFILEINFOW*>(lp);
         if (!info || !v->shown) return FALSE;
@@ -2205,7 +2020,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         info->iNumBits = 24;
         return TRUE;
     }
-
 
     case DVPLUGINMSG_GETPICSIZE:
     case DVPLUGINMSG_GETORIGINALPICSIZE:
@@ -2218,11 +2032,9 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
     }
 
-
     case DVPLUGINMSG_GETCAPABILITIES:
         return VPCAPABILITY_WANTFOCUS | VPCAPABILITY_WANTMOUSEWHEEL |
                VPCAPABILITY_HASACCELERATORS;
-
 
     case DVPLUGINMSG_TRANSLATEACCEL: {
         MSG* m = reinterpret_cast<MSG*>(lp);
@@ -2231,22 +2043,18 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return HandleKey(hwnd, v, m->wParam);
     }
 
-
     case DVPLUGINMSG_CLEAR:
     case DVPLUGINMSG_CLEARFORDELETE:
         Clear(hwnd, v);
         InvalidateRect(hwnd, nullptr, FALSE);
         return TRUE;
 
-
     case DVPLUGINMSG_MOUSEWHEEL:
         return HandleWheel(hwnd, v, wp) ? TRUE : FALSE;
-
 
     case WM_MOUSEWHEEL:
         if (HandleWheel(hwnd, v, wp)) return 0;
         break;
-
 
     case WM_LBUTTONDOWN:
         SetFocus(hwnd);
@@ -2254,17 +2062,14 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         BeginZoom(hwnd, v);
         return 0;
 
-
     case WM_LBUTTONUP:
         EndZoom(hwnd, v);
         UpdateWindow(hwnd);
         return 0;
 
-
     case WM_CAPTURECHANGED:
         if (v->zooming) EndZoom(hwnd, v);
         return 0;
-
 
     case WM_MOUSEMOVE: {
         POINT now;
@@ -2276,16 +2081,13 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
-
     case WM_GETDLGCODE:
         return DLGC_WANTARROWS;
-
 
     case WM_KEYDOWN:
         ShowCounter(hwnd, v);
         if (HandleKey(hwnd, v, wp)) return 0;
         break;
-
 
     case WM_TIMER:
         if (wp == kCounterTimer) {
@@ -2297,7 +2099,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
 
-
     case DVPLUGINMSG_RESIZE:
     case DVPLUGINMSG_REDRAW:
     case WM_SIZE:
@@ -2307,22 +2108,18 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
 
-
     case WM_ERASEBKGND:
         return 1;
-
 
     case WM_PAINT:
         Paint(hwnd, v);
         return 0;
-
 
     case WM_DESTROY:
         if (v->keys) UnhookWindowsHookEx(v->keys);
         v->keys = nullptr;
         Clear(hwnd, v);
         return 0;
-
 
     case WM_NCDESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -2332,15 +2129,12 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-
 // ================================================================ Plugin exports
-
 
 static void Copy(LPWSTR dst, UINT cch, const wchar_t* src)
 {
     if (dst && cch) lstrcpynW(dst, src, cch);
 }
-
 
 PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
 {
@@ -2356,7 +2150,6 @@ PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
     info->idPlugin = kPluginGuid;
     return TRUE;
 }
-
 
 PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND, LPWSTR name, LPVIEWERPLUGINFILEINFOW info, HANDLE)
 {
@@ -2381,7 +2174,6 @@ PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND, LPWSTR name, LPVIEWERPLUGINFILEINFOW 
     return TRUE;
 }
 
-
 PLUGIN_EXPORT HWND DVP_CreateViewer(HWND parent, LPRECT rc, DWORD flags)
 {
     WNDCLASSW wc = {};
@@ -2391,18 +2183,15 @@ PLUGIN_EXPORT HWND DVP_CreateViewer(HWND parent, LPRECT rc, DWORD flags)
     wc.lpszClassName = kClass;
     RegisterClassW(&wc);
 
-
     wc.lpfnWndProc = ZoomProc;
     wc.lpszClassName = kZoomClass;
     RegisterClassW(&wc);
-
 
     DWORD exStyle = (flags & DVPCVF_Border) ? WS_EX_CLIENTEDGE : 0;
     return CreateWindowExW(exStyle, kClass, L"", WS_CHILD | WS_VISIBLE,
                            rc->left, rc->top, Width(*rc), Height(*rc),
                            parent, nullptr, g_module, nullptr);
 }
-
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
