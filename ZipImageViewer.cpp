@@ -1034,8 +1034,6 @@ struct Viewer {
     bool zooming = false;         // true while the button is held
     HWND zoom = nullptr;          // fullscreen overlay, only while zooming
     int panX = 0, panY = 0;       // zoomed image offset on the screen (never > 0)
-    HDC zoomDc = nullptr;         // cover-scaled image, rendered once per page
-    HBITMAP zoomBmp = nullptr;
 };
 
 static MONITORINFO Monitor(HWND hwnd)
@@ -1236,43 +1234,8 @@ static void Paint(HWND hwnd, Viewer* v)
 
 // ================================================================ Fullscreen zoom
 
-static void FreeZoomCache(Viewer* v)
-{
-    // The DC goes first, which releases the bitmap selected into it.
-    if (v->zoomDc) DeleteDC(v->zoomDc);
-    if (v->zoomBmp) DeleteObject(v->zoomBmp);
-    v->zoomDc = nullptr;
-    v->zoomBmp = nullptr;
-}
-
-// Renders the cover-scaled image once, so that panning only has to copy pixels.
-// On failure zoomDc stays null and PaintZoom scales directly instead.
-static void PrepareZoomCache(HWND zoom, Viewer* v)
-{
-    FreeZoomCache(v);
-    if (!v->shown) return;
-    RECT screen;
-    GetClientRect(zoom, &screen);
-    if (IsRectEmpty(&screen)) return;
-
-    const Image& img = v->shown->full;
-    SIZE s = Scaled(img, CoverScale(img, Width(screen), Height(screen)));
-
-    HDC window = GetDC(zoom);
-    if (!window) return;
-    v->zoomDc = CreateCompatibleDC(window);
-    v->zoomBmp = CreateCompatibleBitmap(window, s.cx, s.cy);
-    ReleaseDC(zoom, window);
-
-    if (!v->zoomDc || !v->zoomBmp || !SelectObject(v->zoomDc, v->zoomBmp)) {
-        Log(L"Zoom cache failed");
-        FreeZoomCache(v);
-        return;
-    }
-    Draw(v->zoomDc, img, { 0, 0, s.cx, s.cy });
-}
-
 // The image covers the whole overlay, so no background fill is needed.
+// Scales straight from the decoded pixels; COLORONCOLOR keeps panning fast.
 static void PaintZoom(HWND zoom, Viewer* v)
 {
     PAINTSTRUCT ps;
@@ -1280,15 +1243,14 @@ static void PaintZoom(HWND zoom, Viewer* v)
     RECT screen;
     GetClientRect(zoom, &screen);
     if (v && v->shown && !IsRectEmpty(&screen)) {
-        if (v->zoomDc) {
-            BitBlt(dc, 0, 0, Width(screen), Height(screen),
-                   v->zoomDc, -v->panX, -v->panY, SRCCOPY);
-        } else {
-            const Image& img = v->shown->full;
-            SIZE s = Scaled(img, CoverScale(img, Width(screen), Height(screen)));
-            RECT dst = { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy };
-            Draw(dc, img, dst);
-        }
+        const Image& img = v->shown->full;
+        SIZE s = Scaled(img, CoverScale(img, Width(screen), Height(screen)));
+        RECT dst = { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy };
+        BITMAPINFO bi = DibInfo(img.width, img.height);
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchDIBits(dc, dst.left, dst.top, Width(dst), Height(dst),
+                      0, 0, img.width, img.height,
+                      img.pixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
     }
     EndPaint(zoom, &ps);
 }
@@ -1367,7 +1329,6 @@ static void EndZoom(HWND hwnd, Viewer* v)
     HWND zoom = v->zoom;
     v->zoom = nullptr;
     if (zoom) DestroyWindow(zoom);
-    FreeZoomCache(v);
     if (GetCapture() == hwnd) ReleaseCapture();
     InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -1396,7 +1357,6 @@ static void BeginZoom(HWND hwnd, Viewer* v)
 
     v->zooming = true;
     SetCapture(hwnd);
-    PrepareZoomCache(v->zoom, v);   // before showing, so no blank overlay appears
     ShowWindow(v->zoom, SW_SHOWNOACTIVATE);
     UpdateZoom(v, true);
 }
@@ -1430,8 +1390,6 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
 
     v->shown = picture;
     v->message.clear();
-    // Rebuilt right away: NotifySize can repaint the overlay through WM_SIZE.
-    if (v->zooming && v->zoom) PrepareZoomCache(v->zoom, v);
     LockView(hwnd, v);
     NotifySize(hwnd, v);   // before painting; a resize arrives as WM_SIZE
     UpdateZoom(v, true);
@@ -1544,7 +1502,7 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 static void Clear(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kCounterTimer);
-    EndZoom(hwnd, v);   // also frees the zoom cache
+    EndZoom(hwnd, v);
     v->session.reset();
     v->shown.reset();
     SetRectEmpty(&v->view);
