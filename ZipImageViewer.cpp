@@ -17,7 +17,6 @@
 #include <wincodec.h>
 #include <stdint.h>
 #include <algorithm>
-#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,8 +30,7 @@ extern "C" {
 
 // ================================================================ Settings
 
-static const bool   kEnableLog = false;   // true = write ZipImageViewer.log
-static const UINT   kCounterMs = 1200;    // counter hides after this idle time
+static const UINT   kCounterMs = 100;     // counter hides after this idle time
 static const size_t kCacheMB = 512;       // memory for extracted pages
 static const int    kBackColor = COLOR_BTNFACE; // fills any space around an image
 
@@ -50,55 +48,17 @@ static const GUID kPluginGuid =
 static int Width(const RECT& r) { return r.right - r.left; }
 static int Height(const RECT& r) { return r.bottom - r.top; }
 
-// ================================================================ Paths and log
+// ================================================================ Libraries
 
-static std::wstring ModulePath()
-{
-    wchar_t path[32768] = {};
-    GetModuleFileNameW(g_module, path, 32768);
-    return path;
-}
-
-static std::wstring PluginDir()
-{
-    std::wstring p = ModulePath();
-    return p.substr(0, p.find_last_of(L"\\/") + 1);
-}
-
-static void Log(const std::wstring& text)
-{
-    if (!kEnableLog) return;
-
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    wchar_t prefix[64];
-    wsprintfW(prefix, L"%02u:%02u:%02u.%03u ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-    std::wstring line = prefix + text + L"\r\n";
-
-    int size = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(),
-                                   nullptr, 0, nullptr, nullptr);
-    std::string utf8(size, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(),
-                        &utf8[0], size, nullptr, nullptr);
-
-    std::wstring file = ModulePath();
-    file = file.substr(0, file.find_last_of(L'.')) + L".log";
-    HANDLE h = CreateFileW(file.c_str(), FILE_APPEND_DATA,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        DWORD written;
-        WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
-        CloseHandle(h);
-    }
-}
-
+// Loads a DLL from the plugin's own folder.
 static HMODULE LoadLocal(const wchar_t* name)
 {
-    std::wstring path = PluginDir() + name;
-    HMODULE dll = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!dll) Log(L"Cannot load " + path + L", error " + std::to_wstring(GetLastError()));
-    return dll;
+    wchar_t module[32768] = {};
+    GetModuleFileNameW(g_module, module, 32768);
+    std::wstring path = module;
+    path.erase(path.find_last_of(L"\\/") + 1);
+    path += name;
+    return LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 }
 
 template <class T>
@@ -377,31 +337,23 @@ static void Shrink(IWICImagingFactory* factory, Picture& pic, int boxW, int boxH
     if (bitmap) bitmap->Release();
 }
 
-static bool Decode(IWICImagingFactory* factory, const std::vector<BYTE>& data,
-                   Image& img, const wchar_t*& used)
+static bool Decode(IWICImagingFactory* factory, const std::vector<BYTE>& data, Image& img)
 {
     if (data.size() < 12) return false;
     const BYTE* d = data.data();
     bool ok = false, alpha = true;
 
     if (d[0] == 0xFF && d[1] == 0xD8) {
-        used = L"TurboJPEG";
         ok = DecodeJpeg(data, img);
         if (ok) alpha = false;
     } else if (memcmp(d, "\x89PNG", 4) == 0) {
-        used = L"libpng";
         ok = DecodePng(data, img);
     } else if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0) {
-        used = L"libwebp";
         ok = DecodeWebp(data, img);
     } else if ((d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0) {
-        used = L"libjxl";
         ok = DecodeJxl(data, img);
     }
-    if (!ok) {
-        used = L"Windows codec";
-        ok = DecodeWic(factory, data, img);
-    }
+    if (!ok) ok = DecodeWic(factory, data, img);
     if (ok && alpha) {   // put transparency on white
         for (size_t i = 0; i < img.pixels.size(); i += 4) {
             int a = img.pixels[i + 3];
@@ -842,7 +794,7 @@ struct Session {
 
     static DWORD WINAPI ExtractThread(void* p)
     {
-        try { static_cast<Session*>(p)->ExtractLoop(); } catch (...) { Log(L"Extract error"); }
+        try { static_cast<Session*>(p)->ExtractLoop(); } catch (...) {}
         return 0;
     }
     static DWORD WINAPI DecodeThread(void* p)
@@ -865,7 +817,6 @@ struct Session {
         threads.push_back(CreateThread(nullptr, 0, ExtractThread, this, 0, nullptr));
         for (int i = 0; i < decoders; ++i)
             threads.push_back(CreateThread(nullptr, 0, DecodeThread, this, 0, nullptr));
-        Log(L"Opened " + std::wstring(path));
         return true;
     }
 
@@ -986,20 +937,15 @@ void Session::DecodeLoop()
         LeaveCriticalSection(&cs);
 
         std::shared_ptr<Picture> picture;
-        const wchar_t* used = L"none";
-        ULONGLONG start = GetTickCount64();
         try {
             picture = std::make_shared<Picture>();
-            if (Decode(factory, *bytes, picture->full, used))
+            if (Decode(factory, *bytes, picture->full))
                 Shrink(factory, *picture, w, h);
             else
                 picture.reset();
         } catch (...) {
             picture.reset();
         }
-        Log(L"Page " + std::to_wstring(page + 1) + L": " + used + L", " +
-            std::to_wstring(GetTickCount64() - start) + L" ms" +
-            (picture ? L"" : L", FAILED"));
 
         EnterCriticalSection(&cs);
         slots[page].busy = false;
@@ -1350,10 +1296,7 @@ static void BeginZoom(HWND hwnd, Viewer* v)
                               kZoomClass, L"", WS_POPUP,
                               screen.left, screen.top, Width(screen), Height(screen),
                               root, nullptr, g_module, hwnd);
-    if (!v->zoom) {
-        Log(L"Zoom window failed " + std::to_wstring(GetLastError()));
-        return;
-    }
+    if (!v->zoom) return;
 
     v->zooming = true;
     SetCapture(hwnd);
@@ -1363,11 +1306,14 @@ static void BeginZoom(HWND hwnd, Viewer* v)
 
 // ================================================================ Pages
 
+// Shows the counter, or keeps it up. Repaints only when it was hidden.
 static void ShowCounter(HWND hwnd, Viewer* v)
 {
-    v->counter = true;
     SetTimer(hwnd, kCounterTimer, kCounterMs, nullptr);
-    InvalidateRect(hwnd, nullptr, FALSE);
+    if (!v->counter) {
+        v->counter = true;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
 }
 
 // Tells Opus the image size changed, so it can resize the viewer window.
@@ -1405,8 +1351,12 @@ static void GoTo(HWND hwnd, Viewer* v, long long page)
     v->page = (size_t)page;
     v->message.clear();
     std::shared_ptr<Picture> picture = v->session->Request(v->page);
-    if (picture) Display(hwnd, v, picture);
-    else PostMessageW(hwnd, kPageReady, v->page, 0);
+    if (picture) {
+        Display(hwnd, v, picture);
+    } else {
+        InvalidateRect(hwnd, nullptr, FALSE);   // new page number while it loads
+        PostMessageW(hwnd, kPageReady, v->page, 0);
+    }
 }
 
 // Moves by pages. Stepping past either end asks Opus for the neighbouring file.
@@ -1487,12 +1437,15 @@ static HWND ViewerFor(HWND target)
 static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 {
     MSG* m = reinterpret_cast<MSG*>(lp);
-    if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN &&
-        m->wParam != VK_SPACE) {
+    if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN) {
         HWND viewer = ViewerFor(m->hwnd);
         Viewer* v = viewer
             ? reinterpret_cast<Viewer*>(GetWindowLongPtrW(viewer, GWLP_USERDATA)) : nullptr;
-        if (v && HandleKey(viewer, v, m->wParam)) m->message = WM_NULL;   // consumed
+        if (v) {
+            ShowCounter(viewer, v);
+            if (m->wParam != VK_SPACE && HandleKey(viewer, v, m->wParam))
+                m->message = WM_NULL;   // consumed
+        }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
 }
@@ -1545,7 +1498,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
         GetCursorPos(&v->last);
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
-        if (!v->keys) Log(L"Keyboard hook failed " + std::to_wstring(GetLastError()));
         return 0;
 
     case DVPLUGINMSG_LOADW:
@@ -1606,7 +1558,9 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case DVPLUGINMSG_TRANSLATEACCEL: {
         MSG* m = reinterpret_cast<MSG*>(lp);
-        return m && m->message == WM_KEYDOWN && HandleKey(hwnd, v, m->wParam);
+        if (!m || m->message != WM_KEYDOWN) return FALSE;
+        ShowCounter(hwnd, v);
+        return HandleKey(hwnd, v, m->wParam);
     }
 
     case DVPLUGINMSG_CLEAR:
@@ -1651,6 +1605,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return DLGC_WANTARROWS;
 
     case WM_KEYDOWN:
+        ShowCounter(hwnd, v);
         if (HandleKey(hwnd, v, wp)) return 0;
         break;
 
