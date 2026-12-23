@@ -76,7 +76,7 @@ static bool IsSupportedImage(const wchar_t* path)
 {
     const wchar_t* ext = PathFindExtensionW(path);
     for (const wchar_t* e : { L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".webp",
-                              L".jxl" })
+                              L".jxl", L".gif" })
         if (lstrcmpiW(ext, e) == 0) return true;
     return false;
 }
@@ -181,6 +181,36 @@ struct WebpAnimInfo {
 };
 
 
+// giflib 5 ABI (only the leading members that are used)
+struct GifColor {
+    uint8_t red, green, blue;
+};
+struct GifColorMap {
+    int ColorCount, BitsPerPixel;
+    bool SortFlag;
+    GifColor* Colors;
+};
+struct GifImageDesc {
+    int Left, Top, Width, Height;
+    bool Interlace;
+    GifColorMap* ColorMap;
+};
+struct GifFile {
+    int SWidth, SHeight, SColorResolution, SBackGroundColor;
+    uint8_t AspectByte;
+    GifColorMap* SColorMap;
+    int ImageCount;
+    GifImageDesc Image;
+    void* SavedImages;
+    int ExtensionBlockCount;
+    void* ExtensionBlocks;
+    int Error;
+    void* UserData;
+};
+typedef int (*GifReadFn)(GifFile*, uint8_t*, int);
+static const int kGifImage = 2, kGifExtension = 3, kGifTerminate = 4;
+
+
 struct Codecs {
     void* (*tjInit)();
     int (*tjHeader)(void*, const unsigned char*, unsigned long, int*, int*, int*, int*);
@@ -214,6 +244,13 @@ struct Codecs {
     void* (*jxlRunnerCreate)(const void*, size_t);
     void (*jxlRunnerDestroy)(void*);
     size_t (*jxlThreads)();
+    GifFile* (*gifOpen)(void*, GifReadFn, int*);
+    int (*gifClose)(GifFile*, int*);
+    int (*gifRecord)(GifFile*, int*);
+    int (*gifImageDesc)(GifFile*);
+    int (*gifLine)(GifFile*, uint8_t*, int);
+    int (*gifExtension)(GifFile*, int*, uint8_t**);
+    int (*gifExtensionNext)(GifFile*, uint8_t**);
 
 
     Codecs()
@@ -270,6 +307,16 @@ struct Codecs {
         Bind(threads, jxlRunnerCreate, "JxlThreadParallelRunnerCreate");
         Bind(threads, jxlRunnerDestroy, "JxlThreadParallelRunnerDestroy");
         Bind(threads, jxlThreads, "JxlThreadParallelRunnerDefaultNumWorkerThreads");
+
+
+        HMODULE gif = LoadAnyLocal({ L"libgif.dll", L"libgif-7.dll" }, "DGifOpen");
+        Bind(gif, gifOpen, "DGifOpen");
+        Bind(gif, gifClose, "DGifCloseFile");
+        Bind(gif, gifRecord, "DGifGetRecordType");
+        Bind(gif, gifImageDesc, "DGifGetImageDesc");
+        Bind(gif, gifLine, "DGifGetLine");
+        Bind(gif, gifExtension, "DGifGetExtension");
+        Bind(gif, gifExtensionNext, "DGifGetExtensionNext");
     }
 };
 
@@ -469,6 +516,185 @@ static bool DecodeWebp(const std::vector<BYTE>& data, Picture& pic, const volati
 }
 
 
+// Memory reader for giflib.
+struct GifSource {
+    const BYTE* data;
+    size_t size, pos;
+};
+
+
+static int ReadGif(GifFile* gif, uint8_t* out, int count)
+{
+    GifSource* s = static_cast<GifSource*>(gif->UserData);
+    if (count <= 0) return 0;
+    size_t n = std::min((size_t)count, s->size - s->pos);
+    memcpy(out, s->data + s->pos, n);
+    s->pos += n;
+    return (int)n;
+}
+
+
+struct GifCloser {
+    void operator()(GifFile* gif) const
+    {
+        int error = 0;
+        GetCodecs().gifClose(gif, &error);
+    }
+};
+typedef std::unique_ptr<GifFile, GifCloser> GifHandle;
+
+
+// Reads the GIF header. 'source' must outlive the returned handle.
+static GifHandle OpenGif(GifSource& source)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.gifOpen || !c.gifClose) return nullptr;
+    int error = 0;
+    return GifHandle(c.gifOpen(&source, ReadGif, &error));
+}
+
+
+// Decodes frame by frame (not DGifSlurp), so kAnimMB limits memory while decoding.
+static bool DecodeGif(const std::vector<BYTE>& data, Picture& pic, const volatile bool& stop)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.gifRecord || !c.gifImageDesc || !c.gifLine || !c.gifExtension ||
+        !c.gifExtensionNext)
+        return false;
+
+
+    GifSource source = { data.data(), data.size(), 0 };
+    GifHandle gif = OpenGif(source);
+    Image canvas; // starts fully transparent
+    if (!gif || !canvas.Allocate(gif->SWidth, gif->SHeight)) return false;
+
+
+    UINT delay = 100;
+    int transparent = -1, disposal = 0;
+    uint32_t plays = 1; // without a loop extension, play once
+    size_t used = 0;
+
+
+    while (!stop) {
+        int type = 0;
+        if (!c.gifRecord(gif.get(), &type) || type == kGifTerminate) break;
+
+
+        if (type == kGifExtension) {
+            int code = 0;
+            uint8_t* block = nullptr; // block[0] is the length
+            if (!c.gifExtension(gif.get(), &code, &block)) break;
+
+
+            bool looping = false;
+            if (block && code == 0xF9 && block[0] >= 4) { // graphics control
+                disposal = (block[1] >> 2) & 7;
+                int ms = (block[2] | (block[3] << 8)) * 10;
+                delay = ms > 10 ? (UINT)ms : 100u;
+                transparent = (block[1] & 1) ? block[4] : -1;
+            } else if (block && code == 0xFF && block[0] >= 11) { // application
+                looping = memcmp(block + 1, "NETSCAPE2.0", 11) == 0 ||
+                          memcmp(block + 1, "ANIMEXTS1.0", 11) == 0;
+            }
+
+
+            bool ok = true;
+            while (block) {
+                if (!c.gifExtensionNext(gif.get(), &block)) {
+                    ok = false;
+                    break;
+                }
+                if (looping && block && block[0] >= 3 && (block[1] & 7) == 1) {
+                    uint32_t repeats = block[2] | (block[3] << 8);
+                    plays = repeats ? repeats + 1 : 0;
+                }
+            }
+            if (!ok) break;
+            continue;
+        }
+        if (type != kGifImage) break;
+
+
+        const size_t bytes = canvas.pixels.size();
+        if (used && used + bytes > (kAnimMB << 20)) break;
+        if (!c.gifImageDesc(gif.get())) break;
+
+
+        const GifImageDesc d = gif->Image;
+        const GifColorMap* map = d.ColorMap ? d.ColorMap : gif->SColorMap;
+        if (!map || !map->Colors || d.Width <= 0 || d.Height <= 0 ||
+            (long long)d.Width * d.Height > 100000000LL)
+            break;
+
+
+        std::vector<BYTE> previous;
+        if (disposal == 3) previous = canvas.pixels;
+
+
+        static const int start[] = { 0, 4, 2, 1 }, step[] = { 8, 8, 4, 2 };
+        std::vector<uint8_t> line((size_t)d.Width);
+        int pass = 0, y = 0, rows = 0;
+        for (; rows < d.Height; ++rows) {
+            if (stop) return false;
+            if (!c.gifLine(gif.get(), line.data(), d.Width)) break;
+
+
+            int row = d.Top + y;
+            if (row >= 0 && row < canvas.height) {
+                for (int x = 0; x < d.Width && d.Left + x < canvas.width; ++x) {
+                    int index = line[x];
+                    if (index == transparent || index >= map->ColorCount) continue;
+                    BYTE* p = &canvas.pixels[((size_t)row * canvas.width + d.Left + x) * 4];
+                    p[0] = map->Colors[index].blue;
+                    p[1] = map->Colors[index].green;
+                    p[2] = map->Colors[index].red;
+                    p[3] = 255;
+                }
+            }
+
+
+            if (!d.Interlace) {
+                ++y;
+            } else {
+                y += step[pass];
+                while (y >= d.Height && pass < 3) y = start[++pass];
+            }
+        }
+
+
+        // Keep a truncated first frame, but drop truncated later frames.
+        const bool complete = rows == d.Height;
+        if (!complete && (rows == 0 || !pic.full.pixels.empty())) break;
+
+
+        Image frame = canvas;
+        FlattenAlpha(frame);
+        used += bytes;
+        pic.delays.push_back(delay);
+        if (pic.full.pixels.empty()) pic.full = std::move(frame);
+        else pic.rest.push_back(std::move(frame));
+        if (!complete) break;
+
+
+        if (disposal == 2) { // clear the frame's area
+            for (int row = d.Top; row < std::min(d.Top + d.Height, canvas.height); ++row) {
+                int width = std::min(d.Width, canvas.width - d.Left);
+                if (width > 0)
+                    memset(&canvas.pixels[((size_t)row * canvas.width + d.Left) * 4], 0,
+                           (size_t)width * 4);
+            }
+        } else if (disposal == 3) { // restore what was there before
+            canvas.pixels.swap(previous);
+        }
+        delay = 100;
+        transparent = -1;
+        disposal = 0;
+    }
+    pic.loops = plays;
+    return !stop && !pic.full.pixels.empty();
+}
+
+
 static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
 {
     const Codecs& c = GetCodecs();
@@ -593,6 +819,8 @@ static bool Decode(const std::vector<BYTE>& data, Picture& pic, const volatile b
         return DecodeJpeg(data, pic.full);
     if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0)
         return DecodeWebp(data, pic, stop);
+    if (memcmp(d, "GIF8", 4) == 0)
+        return DecodeGif(data, pic, stop); // flattens each frame itself
 
 
     bool ok = false;
@@ -875,6 +1103,17 @@ static bool ProbeWebp(const std::vector<BYTE>& data, long long& w, long long& h)
 }
 
 
+static bool ProbeGif(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    GifSource source = { data.data(), data.size(), 0 };
+    GifHandle gif = OpenGif(source);
+    if (!gif) return false;
+    w = gif->SWidth;
+    h = gif->SHeight;
+    return true;
+}
+
+
 static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
 {
     const Codecs& c = GetCodecs();
@@ -916,6 +1155,8 @@ static bool ProbeData(const std::vector<BYTE>& data, SIZE& size)
         ok = ProbePng(data, w, h);
     else if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0)
         ok = ProbeWebp(data, w, h);
+    else if (memcmp(d, "GIF8", 4) == 0)
+        ok = ProbeGif(data, w, h);
     else if ((d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0)
         ok = ProbeJxl(data, w, h);
 
@@ -1420,10 +1661,11 @@ static LONG VisibleBottom(HWND hwnd, const RECT& client)
 }
 
 
+// Shows error messages for any file, and the page number for ZIP archives only.
 static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
 {
     std::wstring text = v->message;
-    if (text.empty() && v->counter && v->session)
+    if (text.empty() && v->counter && v->session && !v->session->archive.pages.empty())
         text = std::to_wstring(v->page + 1) + L" / " +
                std::to_wstring(v->session->slots.size());
     if (text.empty()) return;
@@ -2108,12 +2350,8 @@ PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
     info->dwVersionHigh = MAKELONG(0, 1);
     info->dwVersionLow = 0;
     Copy(info->lpszHandleExts, info->cchHandleExtsMax,
-         L".zip;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl");
+         L".zip;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl;.gif");
     Copy(info->lpszName, info->cchNameMax, L"Image Viewer");
-    Copy(info->lpszDescription, info->cchDescriptionMax,
-         L"Views standalone images and images inside ZIP files");
-    Copy(info->lpszCopyright, info->cchCopyrightMax, L"");
-    Copy(info->lpszURL, info->cchURLMax, L"");
     info->uiMajorFileType = DVPMajorType_Image;
     info->idPlugin = kPluginGuid;
     return TRUE;
