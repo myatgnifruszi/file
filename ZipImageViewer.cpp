@@ -16,7 +16,9 @@
 #include <shlwapi.h>
 #include <wincodec.h>   // used only for downscaling in Shrink()
 #include <stdint.h>
+#include <string.h>
 #include <algorithm>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,6 +34,7 @@ extern "C" {
 
 static const UINT   kCounterMs = 100;     // counter hides after this idle time
 static const size_t kCacheMB = 512;       // memory for extracted pages
+static const size_t kAnimMB = 256;        // decoded frames kept per animation
 static const int    kBackColor = COLOR_BTNFACE; // fills any space around an image
 
 static HINSTANCE g_module;
@@ -40,6 +43,7 @@ static const wchar_t kZoomClass[] = L"DOpusZipImageViewerZoom";
 static const UINT kPageReady = WM_APP + 1;
 static const UINT kTurnFile = WM_APP + 2;   // wParam = DVIEWERACTION_PREV or _NEXT
 static const UINT_PTR kCounterTimer = 1;
+static const UINT_PTR kAnimTimer = 2;
 
 // {C4A7D2E1-5B38-4A9C-9E64-1F0B7A83D516}
 static const GUID kPluginGuid =
@@ -50,15 +54,29 @@ static int Height(const RECT& r) { return r.bottom - r.top; }
 
 // ================================================================ Libraries
 
-// Loads a DLL from the plugin's own folder.
-static HMODULE LoadLocal(const wchar_t* name)
+// Loads a DLL from a folder below the plugin's own folder (codec\ by default).
+// The altered search path makes its companion DLLs resolve from that folder too.
+static HMODULE LoadLocal(const wchar_t* name, const wchar_t* folder = L"codec\\")
 {
     wchar_t module[32768] = {};
     GetModuleFileNameW(g_module, module, 32768);
     std::wstring path = module;
     path.erase(path.find_last_of(L"\\/") + 1);
+    path += folder;
     path += name;
     return LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
+
+// Returns the first codec DLL that loads and really exports the wanted function.
+static HMODULE LoadAnyLocal(std::initializer_list<const wchar_t*> names, const char* required)
+{
+    for (const wchar_t* name : names) {
+        HMODULE dll = LoadLocal(name);
+        if (!dll) continue;
+        if (GetProcAddress(dll, required)) return dll;
+        FreeLibrary(dll);
+    }
+    return nullptr;
 }
 
 template <class T>
@@ -87,17 +105,41 @@ struct JxlInfo {
 };
 typedef int (*JxlRunner)(void*, void*, void*, void*, uint32_t, uint32_t);
 
+// libwebpdemux animation ABI
+static const int kDemuxAbi = 0x0107;   // WEBP_DEMUX_ABI_VERSION
+static const int kWebpBgra = 3;        // MODE_BGRA
+struct WebpData {
+    const uint8_t* bytes;
+    size_t size;
+};
+struct WebpAnimOptions {
+    int color_mode, use_threads;
+    uint32_t padding[7];
+};
+struct WebpAnimInfo {
+    uint32_t canvas_width, canvas_height, loop_count, bgcolor, frame_count;
+    uint32_t pad[4];
+};
+
 struct Codecs {
     void* (*tjInit)();
     int (*tjHeader)(void*, const unsigned char*, unsigned long, int*, int*, int*, int*);
     int (*tjDecode)(void*, const unsigned char*, unsigned long, unsigned char*,
                     int, int, int, int, int);
+    int (*tjErrorCode)(void*);
     int (*tjDestroy)(void*);
     int (*pngBegin)(PngImage*, const void*, size_t);
     int (*pngFinish)(PngImage*, const void*, void*, int32_t, void*);
     void (*pngFree)(PngImage*);
     int (*webpInfo)(const uint8_t*, size_t, int*, int*);
     uint8_t* (*webpDecode)(const uint8_t*, size_t, uint8_t*, size_t, int);
+    int (*animOptions)(WebpAnimOptions*, int);
+    void* (*animNew)(const WebpData*, const WebpAnimOptions*, int);
+    int (*animInfo)(const void*, WebpAnimInfo*);
+    int (*animNext)(void*, uint8_t**, int*);
+    int (*animMore)(const void*);
+    void (*animReset)(void*);
+    void (*animDelete)(void*);
     void* (*jxlCreate)(const void*);
     void (*jxlDestroy)(void*);
     int (*jxlSubscribe)(void*, int);
@@ -115,22 +157,36 @@ struct Codecs {
 
     Codecs()
     {
-        HMODULE jpeg = LoadLocal(L"libturbojpeg.dll");
+        HMODULE jpeg = LoadAnyLocal({ L"libturbojpeg.dll", L"libjpeg-8.dll" },
+                                    "tjInitDecompress");
         Bind(jpeg, tjInit, "tjInitDecompress");
         Bind(jpeg, tjHeader, "tjDecompressHeader3");
         Bind(jpeg, tjDecode, "tjDecompress2");
+        Bind(jpeg, tjErrorCode, "tjGetErrorCode");
         Bind(jpeg, tjDestroy, "tjDestroy");
 
-        HMODULE png = LoadLocal(L"libpng16.dll");
+        HMODULE png = LoadAnyLocal({ L"libpng16.dll", L"libpng16-16.dll" },
+                                   "png_image_begin_read_from_memory");
         Bind(png, pngBegin, "png_image_begin_read_from_memory");
         Bind(png, pngFinish, "png_image_finish_read");
         Bind(png, pngFree, "png_image_free");
 
-        HMODULE webp = LoadLocal(L"libwebp.dll");
+        HMODULE webp = LoadAnyLocal(
+            { L"libwebp.dll", L"libwebp-7.dll", L"libwebpdecoder-3.dll" }, "WebPGetInfo");
         Bind(webp, webpInfo, "WebPGetInfo");
         Bind(webp, webpDecode, "WebPDecodeBGRAInto");
 
-        HMODULE jxl = LoadLocal(L"jxl.dll");
+        HMODULE demux = LoadAnyLocal({ L"libwebpdemux.dll", L"libwebpdemux-2.dll" },
+                                     "WebPAnimDecoderNewInternal");
+        Bind(demux, animOptions, "WebPAnimDecoderOptionsInitInternal");
+        Bind(demux, animNew, "WebPAnimDecoderNewInternal");
+        Bind(demux, animInfo, "WebPAnimDecoderGetInfo");
+        Bind(demux, animNext, "WebPAnimDecoderGetNext");
+        Bind(demux, animMore, "WebPAnimDecoderHasMoreFrames");
+        Bind(demux, animReset, "WebPAnimDecoderReset");
+        Bind(demux, animDelete, "WebPAnimDecoderDelete");
+
+        HMODULE jxl = LoadAnyLocal({ L"jxl.dll", L"libjxl.dll" }, "JxlDecoderCreate");
         Bind(jxl, jxlCreate, "JxlDecoderCreate");
         Bind(jxl, jxlDestroy, "JxlDecoderDestroy");
         Bind(jxl, jxlSubscribe, "JxlDecoderSubscribeEvents");
@@ -142,7 +198,8 @@ struct Codecs {
         Bind(jxl, jxlOutSize, "JxlDecoderImageOutBufferSize");
         Bind(jxl, jxlSetOut, "JxlDecoderSetImageOutBuffer");
 
-        HMODULE threads = LoadLocal(L"jxl_threads.dll");
+        HMODULE threads = LoadAnyLocal({ L"jxl_threads.dll", L"libjxl_threads.dll" },
+                                       "JxlThreadParallelRunner");
         Bind(threads, jxlRunner, "JxlThreadParallelRunner");
         Bind(threads, jxlRunnerCreate, "JxlThreadParallelRunnerCreate");
         Bind(threads, jxlRunnerDestroy, "JxlThreadParallelRunnerDestroy");
@@ -173,8 +230,11 @@ struct Image {
 };
 
 struct Picture {
-    Image full;
-    Image fit;   // downscaled copy; empty if the image already fits
+    Image full;                 // the image, or frame 0 of an animation
+    Image fit;                  // downscaled copy; empty if the image already fits
+    std::vector<Image> rest;    // animation frames 1..n-1
+    std::vector<UINT> delays;   // one per frame, in milliseconds
+    uint32_t loops = 0;         // 0 = forever
 };
 
 // Scale at which the image exactly fits inside a w x h box.
@@ -196,21 +256,57 @@ static SIZE Scaled(const Image& img, double scale)
              std::max(1L, (LONG)(img.height * scale + 0.5)) };
 }
 
+// Puts transparency on white.
+static void FlattenAlpha(Image& img)
+{
+    for (size_t i = 0; i < img.pixels.size(); i += 4) {
+        int a = img.pixels[i + 3];
+        if (a == 255) continue;
+        for (int k = 0; k < 3; ++k)
+            img.pixels[i + k] = (BYTE)(img.pixels[i + k] * a / 255 + 255 - a);
+        img.pixels[i + 3] = 255;
+    }
+}
+
 static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img)
 {
     const Codecs& c = GetCodecs();
     if (!c.tjInit || !c.tjHeader || !c.tjDecode || !c.tjDestroy) return false;
-    void* tj = c.tjInit();
+    std::unique_ptr<void, int (*)(void*)> tj(c.tjInit(), c.tjDestroy);
     if (!tj) return false;
+
     int w = 0, h = 0, sub = 0, space = 0;
-    bool ok = c.tjHeader(tj, data.data(), (unsigned long)data.size(),
-                         &w, &h, &sub, &space) == 0 &&
-              img.Allocate(w, h) &&
-              c.tjDecode(tj, data.data(), (unsigned long)data.size(), img.pixels.data(),
-                         w, w * 4, h, 8 /* BGRA */, 0) == 0;
-    c.tjDestroy(tj);
-    return ok;
+    if (c.tjHeader(tj.get(), data.data(), (unsigned long)data.size(),
+                   &w, &h, &sub, &space) != 0 || !img.Allocate(w, h))
+        return false;
+
+    bool cmyk = space == 3 || space == 4;   // CMYK or YCCK
+    if (c.tjDecode(tj.get(), data.data(), (unsigned long)data.size(), img.pixels.data(),
+                   w, w * 4, h, cmyk ? 11 /* CMYK */ : 8 /* BGRA */, 0) != 0) {
+        // Keep images that only raised a warning, such as slightly truncated files.
+        if (!c.tjErrorCode || c.tjErrorCode(tj.get()) != 0) return false;
+    }
+
+    if (cmyk) {   // assumes the usual inverted (Adobe) CMYK
+        for (size_t i = 0; i < img.pixels.size(); i += 4) {
+            BYTE* p = &img.pixels[i];
+            int k = p[3];
+            int r = p[0] * k / 255, g = p[1] * k / 255, b = p[2] * k / 255;
+            p[0] = (BYTE)b;
+            p[1] = (BYTE)g;
+            p[2] = (BYTE)r;
+            p[3] = 255;
+        }
+    }
+    return true;
 }
+
+// Calls png_image_free on every exit path. Calling it twice is harmless.
+struct PngGuard {
+    PngImage* png;
+    void (*release)(PngImage*);
+    ~PngGuard() { release(png); }
+};
 
 static bool DecodePng(const std::vector<BYTE>& data, Image& img)
 {
@@ -218,22 +314,70 @@ static bool DecodePng(const std::vector<BYTE>& data, Image& img)
     if (!c.pngBegin || !c.pngFinish || !c.pngFree) return false;
     PngImage png = {};
     png.version = 1;
+    PngGuard guard = { &png, c.pngFree };
     if (!c.pngBegin(&png, data.data(), data.size())) return false;
-    png.format = 0x13;  // BGRA
-    bool ok = img.Allocate(png.width, png.height) &&
-              c.pngFinish(&png, nullptr, img.pixels.data(), 0, nullptr) != 0;
-    c.pngFree(&png);
-    return ok;
+    png.format = 0x13;  // PNG_FORMAT_BGRA
+    return img.Allocate(png.width, png.height) &&
+           c.pngFinish(&png, nullptr, img.pixels.data(), 0, nullptr) != 0;
 }
 
-static bool DecodeWebp(const std::vector<BYTE>& data, Image& img)
+static bool DecodeAnimatedWebp(const std::vector<BYTE>& data, Picture& pic,
+                               const volatile bool& stop)
 {
     const Codecs& c = GetCodecs();
-    if (!c.webpInfo || !c.webpDecode) return false;
+    if (!c.animOptions || !c.animNew || !c.animInfo || !c.animNext || !c.animMore ||
+        !c.animDelete)
+        return false;
+
+    WebpAnimOptions options = {};
+    if (!c.animOptions(&options, kDemuxAbi)) return false;
+    options.color_mode = kWebpBgra;
+
+    WebpData source = { data.data(), data.size() };
+    std::unique_ptr<void, void (*)(void*)> dec(c.animNew(&source, &options, kDemuxAbi),
+                                               c.animDelete);
+    WebpAnimInfo info = {};
+    if (!dec || !c.animInfo(dec.get(), &info)) return false;
+
+    int previous = 0;
+    size_t used = 0;
+    while (c.animMore(dec.get())) {
+        if (stop) return false;
+        uint8_t* canvas = nullptr;
+        int timestamp = 0;   // time at which this frame ends
+        if (!c.animNext(dec.get(), &canvas, &timestamp)) break;
+
+        Image frame;
+        if (!frame.Allocate(info.canvas_width, info.canvas_height)) return false;
+        // Very long animations loop over the frames that fit in the budget.
+        if (used && used + frame.pixels.size() > (kAnimMB << 20)) break;
+        memcpy(frame.pixels.data(), canvas, frame.pixels.size());
+        FlattenAlpha(frame);
+        used += frame.pixels.size();
+
+        int delay = timestamp - previous;
+        previous = timestamp;
+        pic.delays.push_back(delay > 10 ? (UINT)delay : 100u);
+        if (pic.full.pixels.empty()) pic.full = std::move(frame);
+        else pic.rest.push_back(std::move(frame));
+    }
+    pic.loops = info.loop_count;
+    return !pic.full.pixels.empty();
+}
+
+static bool DecodeWebp(const std::vector<BYTE>& data, Picture& pic, const volatile bool& stop)
+{
+    const Codecs& c = GetCodecs();
     int w = 0, h = 0;
-    return c.webpInfo(data.data(), data.size(), &w, &h) && img.Allocate(w, h) &&
-           c.webpDecode(data.data(), data.size(), img.pixels.data(),
-                        img.pixels.size(), w * 4) != nullptr;
+    if (c.webpInfo && c.webpDecode && c.webpInfo(data.data(), data.size(), &w, &h) &&
+        pic.full.Allocate(w, h) &&
+        c.webpDecode(data.data(), data.size(), pic.full.pixels.data(),
+                     pic.full.pixels.size(), w * 4) != nullptr) {
+        FlattenAlpha(pic.full);
+        return true;
+    }
+    pic.full = Image();   // the simple API rejects animations
+    return DecodeAnimatedWebp(data, pic, stop);
 }
 
 static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
@@ -242,44 +386,44 @@ static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
     if (!c.jxlCreate || !c.jxlDestroy || !c.jxlSubscribe || !c.jxlSetInput ||
         !c.jxlCloseInput || !c.jxlProcess || !c.jxlGetInfo || !c.jxlOutSize || !c.jxlSetOut)
         return false;
-    void* dec = c.jxlCreate(nullptr);
+
+    // Declared before the decoder, so it is destroyed after it.
+    std::unique_ptr<void, void (*)(void*)> runner(nullptr, c.jxlRunnerDestroy);
+    std::unique_ptr<void, void (*)(void*)> dec(c.jxlCreate(nullptr), c.jxlDestroy);
     if (!dec) return false;
 
-    void* runner = nullptr;
     if (c.jxlSetRunner && c.jxlRunner && c.jxlRunnerCreate && c.jxlRunnerDestroy &&
         c.jxlThreads) {
-        runner = c.jxlRunnerCreate(nullptr, c.jxlThreads());
-        if (runner) c.jxlSetRunner(dec, c.jxlRunner, runner);
+        runner.reset(c.jxlRunnerCreate(nullptr, c.jxlThreads()));
+        if (runner) c.jxlSetRunner(dec.get(), c.jxlRunner, runner.get());
     }
 
     const JxlFormat format = { 4, 2 /* uint8 */, 0, 0 };
-    bool ok = false;
-    if (c.jxlSubscribe(dec, 0x40 | 0x1000) == 0 &&
-        c.jxlSetInput(dec, data.data(), data.size()) == 0) {
-        c.jxlCloseInput(dec);
-        for (;;) {
-            int status = c.jxlProcess(dec);
-            if (status == 0x40) {            // basic info
-                JxlInfo info = {};
-                if (c.jxlGetInfo(dec, &info) != 0 || !img.Allocate(info.xsize, info.ysize))
-                    break;
-            } else if (status == 5) {        // needs output buffer
-                size_t size = 0;
-                if (c.jxlOutSize(dec, &format, &size) != 0 || size != img.pixels.size() ||
-                    c.jxlSetOut(dec, &format, img.pixels.data(), size) != 0)
-                    break;
-            } else {
-                ok = status == 0x1000;       // full image
-                break;
-            }
+    if (c.jxlSubscribe(dec.get(), 0x40 | 0x1000) != 0 ||
+        c.jxlSetInput(dec.get(), data.data(), data.size()) != 0)
+        return false;
+    c.jxlCloseInput(dec.get());
+
+    for (;;) {
+        int status = c.jxlProcess(dec.get());
+        if (status == 0x40) {            // basic info
+            JxlInfo info = {};
+            if (c.jxlGetInfo(dec.get(), &info) != 0 || !img.Allocate(info.xsize, info.ysize))
+                return false;
+        } else if (status == 5) {        // needs output buffer
+            size_t size = 0;
+            if (c.jxlOutSize(dec.get(), &format, &size) != 0 || size != img.pixels.size() ||
+                c.jxlSetOut(dec.get(), &format, img.pixels.data(), size) != 0)
+                return false;
+        } else if (status == 0x1000) {   // full image
+            break;
+        } else {
+            return false;
         }
     }
-    if (ok)
-        for (size_t i = 0; i < img.pixels.size(); i += 4)
-            std::swap(img.pixels[i], img.pixels[i + 2]);
-    c.jxlDestroy(dec);
-    if (runner) c.jxlRunnerDestroy(runner);
-    return ok;
+    for (size_t i = 0; i < img.pixels.size(); i += 4)   // RGBA to BGRA
+        std::swap(img.pixels[i], img.pixels[i + 2]);
+    return true;
 }
 
 static void Shrink(IWICImagingFactory* factory, Picture& pic, int boxW, int boxH)
@@ -306,33 +450,23 @@ static void Shrink(IWICImagingFactory* factory, Picture& pic, int boxW, int boxH
     if (bitmap) bitmap->Release();
 }
 
-static bool Decode(const std::vector<BYTE>& data, Image& img)
+static bool Decode(const std::vector<BYTE>& data, Picture& pic, const volatile bool& stop)
 {
     if (data.size() < 12) return false;
     const BYTE* d = data.data();
-    bool ok = false, alpha = true;
 
-    if (d[0] == 0xFF && d[1] == 0xD8) {
-        ok = DecodeJpeg(data, img);
-        alpha = false;
-    } else if (memcmp(d, "\x89PNG", 4) == 0) {
-        ok = DecodePng(data, img);
-    } else if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0) {
-        ok = DecodeWebp(data, img);
-    } else if ((d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0) {
-        ok = DecodeJxl(data, img);
-    }
-    if (!ok) return false;
+    if (d[0] == 0xFF && d[1] == 0xD8)
+        return DecodeJpeg(data, pic.full);
+    if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0)
+        return DecodeWebp(data, pic, stop);
 
-    if (alpha) {   // put transparency on white
-        for (size_t i = 0; i < img.pixels.size(); i += 4) {
-            int a = img.pixels[i + 3];
-            if (a == 255) continue;
-            for (int k = 0; k < 3; ++k)
-                img.pixels[i + k] = (BYTE)(img.pixels[i + k] * a / 255 + 255 - a);
-        }
-    }
-    return true;
+    bool ok = false;
+    if (memcmp(d, "\x89PNG", 4) == 0)
+        ok = DecodePng(data, pic.full);
+    else if ((d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0)
+        ok = DecodeJxl(data, pic.full);
+    if (ok) FlattenAlpha(pic.full);
+    return ok;
 }
 
 // ================================================================ 7-Zip interfaces
@@ -450,8 +584,10 @@ typedef HRESULT(WINAPI* CreateObjectFn)(const GUID*, const GUID*, void**);
 
 static CreateObjectFn LoadSevenZip()
 {
+    HMODULE dll = LoadLocal(L"7z.dll", L"");      // plugin folder first
+    if (!dll) dll = LoadLocal(L"7z.dll");         // then codec\ .
     CreateObjectFn fn;
-    Bind(LoadLocal(L"7z.dll"), fn, "CreateObject");
+    Bind(dll, fn, "CreateObject");
     return fn;
 }
 
@@ -577,10 +713,10 @@ static bool ProbePng(const std::vector<BYTE>& data, long long& w, long long& h)
     if (!c.pngBegin || !c.pngFree) return false;
     PngImage png = {};
     png.version = 1;
+    PngGuard guard = { &png, c.pngFree };
     if (!c.pngBegin(&png, data.data(), data.size())) return false;
     w = png.width;
     h = png.height;
-    c.pngFree(&png);
     return true;
 }
 
@@ -879,7 +1015,7 @@ void Session::DecodeLoop()
         std::shared_ptr<Picture> picture;
         try {
             picture = std::make_shared<Picture>();
-            if (Decode(*bytes, picture->full))
+            if (Decode(*bytes, *picture, stop))
                 Shrink(factory, *picture, w, h);
             else
                 picture.reset();
@@ -916,11 +1052,21 @@ struct Viewer {
     POINT last = {};
     HHOOK keys = nullptr;         // keyboard interception
 
+    size_t frame = 0;             // current animation frame
+    uint32_t played = 0;          // completed animation loops
+
     RECT view = {};               // the fitted image, client coordinates
     bool zooming = false;         // true while the button is held
     HWND zoom = nullptr;          // fullscreen overlay, only while zooming
     int panX = 0, panY = 0;       // zoomed image offset on the screen (never > 0)
 };
+
+// The pixels on display right now. Requires v->shown.
+static const Image& Current(const Viewer* v)
+{
+    const Picture& pic = *v->shown;
+    return (v->frame == 0 || v->frame > pic.rest.size()) ? pic.full : pic.rest[v->frame - 1];
+}
 
 static MONITORINFO Monitor(HWND hwnd)
 {
@@ -1103,8 +1249,10 @@ static void Paint(HWND hwnd, Viewer* v)
 
         if (v->shown && !IsRectEmpty(&v->view)) {
             const Image& fit = v->shown->fit;
-            bool useFit = !fit.pixels.empty() && fit.width >= Width(v->view);
-            Draw(dc, useFit ? fit : v->shown->full, v->view);
+            // The pre-scaled copy holds frame 0 only, so animations skip it.
+            bool useFit = v->shown->rest.empty() && !fit.pixels.empty() &&
+                          fit.width >= Width(v->view);
+            Draw(dc, useFit ? fit : Current(v), v->view);
         }
         RECT area = rc;
         area.bottom = VisibleBottom(hwnd, rc);
@@ -1129,7 +1277,7 @@ static void PaintZoom(HWND zoom, Viewer* v)
     RECT screen;
     GetClientRect(zoom, &screen);
     if (v && v->shown && !IsRectEmpty(&screen)) {
-        const Image& img = v->shown->full;
+        const Image& img = Current(v);
         SIZE s = Scaled(img, CoverScale(img, Width(screen), Height(screen)));
         RECT dst = { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy };
         BITMAPINFO bi = DibInfo(img.width, img.height);
@@ -1244,6 +1392,41 @@ static void BeginZoom(HWND hwnd, Viewer* v)
     UpdateZoom(v, true);
 }
 
+// ================================================================ Animation
+
+static void StartAnimation(HWND hwnd, Viewer* v)
+{
+    KillTimer(hwnd, kAnimTimer);
+    v->frame = 0;
+    v->played = 0;
+    if (v->shown && !v->shown->rest.empty())
+        SetTimer(hwnd, kAnimTimer, v->shown->delays[0], nullptr);
+}
+
+static void NextFrame(HWND hwnd, Viewer* v)
+{
+    if (!v->shown || v->shown->rest.empty()) {
+        KillTimer(hwnd, kAnimTimer);
+        return;
+    }
+    const Picture& pic = *v->shown;
+    size_t next = v->frame + 1;
+    if (next > pic.rest.size()) {
+        if (pic.loops && ++v->played >= pic.loops) {
+            KillTimer(hwnd, kAnimTimer);   // stay on the last frame
+            return;
+        }
+        next = 0;
+    }
+    v->frame = next;
+    SetTimer(hwnd, kAnimTimer, pic.delays[next], nullptr);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    if (v->zoom) {
+        InvalidateRect(v->zoom, nullptr, FALSE);
+        UpdateWindow(v->zoom);
+    }
+}
+
 // ================================================================ Pages
 
 // Shows the counter, or keeps it up. Repaints only when it was hidden.
@@ -1276,6 +1459,7 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
 
     v->shown = picture;
     v->message.clear();
+    StartAnimation(hwnd, v);
     LockView(hwnd, v);
     NotifySize(hwnd, v);   // before painting; a resize arrives as WM_SIZE
     UpdateZoom(v, true);
@@ -1395,11 +1579,14 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 static void Clear(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kCounterTimer);
+    KillTimer(hwnd, kAnimTimer);
     EndZoom(hwnd, v);
     v->session.reset();
     v->shown.reset();
     SetRectEmpty(&v->view);
     v->page = 0;
+    v->frame = 0;
+    v->played = 0;
     v->wheel = 0;
     v->counter = false;
     v->message.clear();
@@ -1462,7 +1649,9 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (picture && picture != v->shown) {
             Display(hwnd, v, picture);
         } else if (failed) {
+            KillTimer(hwnd, kAnimTimer);
             v->shown.reset();
+            v->frame = 0;
             SetRectEmpty(&v->view);
             v->message = L"Cannot display " + s->archive.pages[v->page].name;
             EndZoom(hwnd, v);
@@ -1554,6 +1743,8 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             KillTimer(hwnd, kCounterTimer);
             v->counter = false;
             InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wp == kAnimTimer) {
+            NextFrame(hwnd, v);
         }
         return 0;
 
