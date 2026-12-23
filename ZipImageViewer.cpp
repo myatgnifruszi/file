@@ -1,0 +1,1702 @@
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define NOMINMAX
+#define _WIN32_WINNT 0x0A00
+
+#include <windows.h>
+#include <windowsx.h>
+#include <objbase.h>
+#include <propidl.h>
+#include <commctrl.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <wincodec.h>
+#include <stdint.h>
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+extern "C" {
+#include "viewer plugins.h"
+}
+
+// Exports a function from the DLL (replaces the .def file; build with -Wl,--kill-at).
+#define PLUGIN_EXPORT extern "C" __declspec(dllexport)
+
+// ================================================================ Settings
+
+static const bool   kEnableLog = false;   // true = write ZipImageViewer.log
+static const UINT   kCounterMs = 1200;    // counter hides after this idle time
+static const size_t kCacheMB = 512;       // memory for extracted pages
+static const int    kBackColor = COLOR_BTNFACE; // fills any space around an image
+
+static HINSTANCE g_module;
+static const wchar_t kClass[] = L"DOpusZipImageViewer";
+static const UINT kPageReady = WM_APP + 1;
+static const UINT kTurnFile = WM_APP + 2;   // wParam = DVIEWERACTION_PREV or _NEXT
+static const UINT_PTR kCounterTimer = 1;
+
+// {C4A7D2E1-5B38-4A9C-9E64-1F0B7A83D516}
+static const GUID kPluginGuid =
+    { 0xc4a7d2e1, 0x5b38, 0x4a9c, { 0x9e, 0x64, 0x1f, 0x0b, 0x7a, 0x83, 0xd5, 0x16 } };
+
+static int Width(const RECT& r) { return r.right - r.left; }
+static int Height(const RECT& r) { return r.bottom - r.top; }
+
+// ================================================================ Paths and log
+
+static std::wstring ModulePath()
+{
+    wchar_t path[32768] = {};
+    GetModuleFileNameW(g_module, path, 32768);
+    return path;
+}
+
+static std::wstring PluginDir()
+{
+    std::wstring p = ModulePath();
+    return p.substr(0, p.find_last_of(L"\\/") + 1);
+}
+
+static void Log(const std::wstring& text)
+{
+    if (!kEnableLog) return;
+
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t prefix[64];
+    wsprintfW(prefix, L"%02u:%02u:%02u.%03u ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    std::wstring line = prefix + text + L"\r\n";
+
+    int size = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(),
+                                   nullptr, 0, nullptr, nullptr);
+    std::string utf8(size, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(),
+                        &utf8[0], size, nullptr, nullptr);
+
+    std::wstring file = ModulePath();
+    file = file.substr(0, file.find_last_of(L'.')) + L".log";
+    HANDLE h = CreateFileW(file.c_str(), FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written;
+        WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
+        CloseHandle(h);
+    }
+}
+
+static HMODULE LoadLocal(const wchar_t* name)
+{
+    std::wstring path = PluginDir() + name;
+    HMODULE dll = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!dll) Log(L"Cannot load " + path + L", error " + std::to_wstring(GetLastError()));
+    return dll;
+}
+
+template <class T>
+static void Bind(HMODULE dll, T& fn, const char* name)
+{
+    fn = dll ? reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(dll, name)))
+             : nullptr;
+}
+
+// ================================================================ Image libraries
+
+struct PngImage {
+    void* opaque;
+    uint32_t version, width, height, format, flags, colormap_entries, warning_or_error;
+    char message[64];
+};
+struct JxlFormat {
+    uint32_t num_channels;
+    int data_type, endianness;
+    size_t align;
+};
+struct JxlInfo {
+    int have_container;
+    uint32_t xsize, ysize;
+    uint8_t rest[1024];
+};
+typedef int (*JxlRunner)(void*, void*, void*, void*, uint32_t, uint32_t);
+
+struct Codecs {
+    void* (*tjInit)();
+    int (*tjHeader)(void*, const unsigned char*, unsigned long, int*, int*, int*, int*);
+    int (*tjDecode)(void*, const unsigned char*, unsigned long, unsigned char*,
+                    int, int, int, int, int);
+    int (*tjDestroy)(void*);
+    int (*pngBegin)(PngImage*, const void*, size_t);
+    int (*pngFinish)(PngImage*, const void*, void*, int32_t, void*);
+    void (*pngFree)(PngImage*);
+    int (*webpInfo)(const uint8_t*, size_t, int*, int*);
+    uint8_t* (*webpDecode)(const uint8_t*, size_t, uint8_t*, size_t, int);
+    void* (*jxlCreate)(const void*);
+    void (*jxlDestroy)(void*);
+    int (*jxlSubscribe)(void*, int);
+    int (*jxlSetRunner)(void*, JxlRunner, void*);
+    int (*jxlSetInput)(void*, const uint8_t*, size_t);
+    void (*jxlCloseInput)(void*);
+    int (*jxlProcess)(void*);
+    int (*jxlGetInfo)(const void*, JxlInfo*);
+    int (*jxlOutSize)(const void*, const JxlFormat*, size_t*);
+    int (*jxlSetOut)(void*, const JxlFormat*, void*, size_t);
+    JxlRunner jxlRunner;
+    void* (*jxlRunnerCreate)(const void*, size_t);
+    void (*jxlRunnerDestroy)(void*);
+    size_t (*jxlThreads)();
+
+    Codecs()
+    {
+        HMODULE jpeg = LoadLocal(L"libturbojpeg.dll");
+        Bind(jpeg, tjInit, "tjInitDecompress");
+        Bind(jpeg, tjHeader, "tjDecompressHeader3");
+        Bind(jpeg, tjDecode, "tjDecompress2");
+        Bind(jpeg, tjDestroy, "tjDestroy");
+
+        HMODULE png = LoadLocal(L"libpng16.dll");
+        Bind(png, pngBegin, "png_image_begin_read_from_memory");
+        Bind(png, pngFinish, "png_image_finish_read");
+        Bind(png, pngFree, "png_image_free");
+
+        HMODULE webp = LoadLocal(L"libwebp.dll");
+        Bind(webp, webpInfo, "WebPGetInfo");
+        Bind(webp, webpDecode, "WebPDecodeBGRAInto");
+
+        HMODULE jxl = LoadLocal(L"jxl.dll");
+        Bind(jxl, jxlCreate, "JxlDecoderCreate");
+        Bind(jxl, jxlDestroy, "JxlDecoderDestroy");
+        Bind(jxl, jxlSubscribe, "JxlDecoderSubscribeEvents");
+        Bind(jxl, jxlSetRunner, "JxlDecoderSetParallelRunner");
+        Bind(jxl, jxlSetInput, "JxlDecoderSetInput");
+        Bind(jxl, jxlCloseInput, "JxlDecoderCloseInput");
+        Bind(jxl, jxlProcess, "JxlDecoderProcessInput");
+        Bind(jxl, jxlGetInfo, "JxlDecoderGetBasicInfo");
+        Bind(jxl, jxlOutSize, "JxlDecoderImageOutBufferSize");
+        Bind(jxl, jxlSetOut, "JxlDecoderSetImageOutBuffer");
+
+        HMODULE threads = LoadLocal(L"jxl_threads.dll");
+        Bind(threads, jxlRunner, "JxlThreadParallelRunner");
+        Bind(threads, jxlRunnerCreate, "JxlThreadParallelRunnerCreate");
+        Bind(threads, jxlRunnerDestroy, "JxlThreadParallelRunnerDestroy");
+        Bind(threads, jxlThreads, "JxlThreadParallelRunnerDefaultNumWorkerThreads");
+    }
+};
+
+static const Codecs& GetCodecs()
+{
+    static Codecs codecs;
+    return codecs;
+}
+
+// ================================================================ Decoding
+
+struct Image {
+    int width = 0, height = 0;
+    std::vector<BYTE> pixels;   // top-down BGRA
+
+    bool Allocate(long long w, long long h)
+    {
+        if (w <= 0 || h <= 0 || w > 65535 || h > 65535 || w * h > 100000000LL) return false;
+        width = (int)w;
+        height = (int)h;
+        pixels.resize((size_t)(w * h) * 4);
+        return true;
+    }
+};
+
+struct Picture {
+    Image full;
+    Image fit;   // downscaled copy; empty if the image already fits
+};
+
+// Scale at which the image exactly fits inside a w x h box.
+static double FitScale(const Image& img, int w, int h)
+{
+    return std::min((double)w / img.width, (double)h / img.height);
+}
+
+// Scale at which the image completely covers a w x h box.
+static double CoverScale(const Image& img, int w, int h)
+{
+    return std::max((double)w / img.width, (double)h / img.height);
+}
+
+// Image size at the given scale, rounded, at least 1 x 1.
+static SIZE Scaled(const Image& img, double scale)
+{
+    return { std::max(1L, (LONG)(img.width * scale + 0.5)),
+             std::max(1L, (LONG)(img.height * scale + 0.5)) };
+}
+
+static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.tjInit || !c.tjHeader || !c.tjDecode || !c.tjDestroy) return false;
+    void* tj = c.tjInit();
+    if (!tj) return false;
+    int w = 0, h = 0, sub = 0, space = 0;
+    bool ok = c.tjHeader(tj, data.data(), (unsigned long)data.size(),
+                         &w, &h, &sub, &space) == 0 &&
+              img.Allocate(w, h) &&
+              c.tjDecode(tj, data.data(), (unsigned long)data.size(), img.pixels.data(),
+                         w, w * 4, h, 8 /* BGRA */, 0) == 0;
+    c.tjDestroy(tj);
+    return ok;
+}
+
+static bool DecodePng(const std::vector<BYTE>& data, Image& img)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.pngBegin || !c.pngFinish || !c.pngFree) return false;
+    PngImage png = {};
+    png.version = 1;
+    if (!c.pngBegin(&png, data.data(), data.size())) return false;
+    png.format = 0x13;  // BGRA
+    bool ok = img.Allocate(png.width, png.height) &&
+              c.pngFinish(&png, nullptr, img.pixels.data(), 0, nullptr) != 0;
+    c.pngFree(&png);
+    return ok;
+}
+
+static bool DecodeWebp(const std::vector<BYTE>& data, Image& img)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.webpInfo || !c.webpDecode) return false;
+    int w = 0, h = 0;
+    return c.webpInfo(data.data(), data.size(), &w, &h) && img.Allocate(w, h) &&
+           c.webpDecode(data.data(), data.size(), img.pixels.data(),
+                        img.pixels.size(), w * 4) != nullptr;
+}
+
+static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.jxlCreate || !c.jxlDestroy || !c.jxlSubscribe || !c.jxlSetInput ||
+        !c.jxlCloseInput || !c.jxlProcess || !c.jxlGetInfo || !c.jxlOutSize || !c.jxlSetOut)
+        return false;
+    void* dec = c.jxlCreate(nullptr);
+    if (!dec) return false;
+
+    void* runner = nullptr;
+    if (c.jxlSetRunner && c.jxlRunner && c.jxlRunnerCreate && c.jxlRunnerDestroy &&
+        c.jxlThreads) {
+        runner = c.jxlRunnerCreate(nullptr, c.jxlThreads());
+        if (runner) c.jxlSetRunner(dec, c.jxlRunner, runner);
+    }
+
+    const JxlFormat format = { 4, 2 /* uint8 */, 0, 0 };
+    bool ok = false;
+    if (c.jxlSubscribe(dec, 0x40 | 0x1000) == 0 &&
+        c.jxlSetInput(dec, data.data(), data.size()) == 0) {
+        c.jxlCloseInput(dec);
+        for (;;) {
+            int status = c.jxlProcess(dec);
+            if (status == 0x40) {            // basic info
+                JxlInfo info = {};
+                if (c.jxlGetInfo(dec, &info) != 0 || !img.Allocate(info.xsize, info.ysize))
+                    break;
+            } else if (status == 5) {        // needs output buffer
+                size_t size = 0;
+                if (c.jxlOutSize(dec, &format, &size) != 0 || size != img.pixels.size() ||
+                    c.jxlSetOut(dec, &format, img.pixels.data(), size) != 0)
+                    break;
+            } else {
+                ok = status == 0x1000;       // full image
+                break;
+            }
+        }
+    }
+    if (ok)
+        for (size_t i = 0; i < img.pixels.size(); i += 4)
+            std::swap(img.pixels[i], img.pixels[i + 2]);
+    c.jxlDestroy(dec);
+    if (runner) c.jxlRunnerDestroy(runner);
+    return ok;
+}
+
+static bool DecodeWic(IWICImagingFactory* factory, const std::vector<BYTE>& data, Image& img)
+{
+    if (!factory) return false;
+    IWICStream* stream = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    UINT w = 0, h = 0;
+
+    bool ok =
+        SUCCEEDED(factory->CreateStream(&stream)) &&
+        SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(data.data()),
+                                               (DWORD)data.size())) &&
+        SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr,
+                                                   WICDecodeMetadataCacheOnDemand, &decoder)) &&
+        SUCCEEDED(decoder->GetFrame(0, &frame)) &&
+        SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+        SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppBGRA,
+                                        WICBitmapDitherTypeNone, nullptr, 0.0,
+                                        WICBitmapPaletteTypeCustom)) &&
+        SUCCEEDED(converter->GetSize(&w, &h)) && img.Allocate(w, h) &&
+        SUCCEEDED(converter->CopyPixels(nullptr, w * 4, (UINT)img.pixels.size(),
+                                        img.pixels.data()));
+
+    if (converter) converter->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    if (stream) stream->Release();
+    return ok;
+}
+
+static void Shrink(IWICImagingFactory* factory, Picture& pic, int boxW, int boxH)
+{
+    const Image& src = pic.full;
+    double scale = FitScale(src, boxW, boxH);
+    if (!factory || scale >= 1.0) return;
+    SIZE size = Scaled(src, scale);
+
+    IWICBitmap* bitmap = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    bool ok =
+        SUCCEEDED(factory->CreateBitmapFromMemory(
+            src.width, src.height, GUID_WICPixelFormat32bppBGRA, src.width * 4,
+            (UINT)src.pixels.size(), const_cast<BYTE*>(src.pixels.data()), &bitmap)) &&
+        SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
+        SUCCEEDED(scaler->Initialize(bitmap, size.cx, size.cy,
+                                     WICBitmapInterpolationModeFant)) &&
+        pic.fit.Allocate(size.cx, size.cy) &&
+        SUCCEEDED(scaler->CopyPixels(nullptr, size.cx * 4, (UINT)pic.fit.pixels.size(),
+                                     pic.fit.pixels.data()));
+    if (!ok) pic.fit = Image();
+    if (scaler) scaler->Release();
+    if (bitmap) bitmap->Release();
+}
+
+static bool Decode(IWICImagingFactory* factory, const std::vector<BYTE>& data,
+                   Image& img, const wchar_t*& used)
+{
+    if (data.size() < 12) return false;
+    const BYTE* d = data.data();
+    bool ok = false, alpha = true;
+
+    if (d[0] == 0xFF && d[1] == 0xD8) {
+        used = L"TurboJPEG";
+        ok = DecodeJpeg(data, img);
+        if (ok) alpha = false;
+    } else if (memcmp(d, "\x89PNG", 4) == 0) {
+        used = L"libpng";
+        ok = DecodePng(data, img);
+    } else if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0) {
+        used = L"libwebp";
+        ok = DecodeWebp(data, img);
+    } else if ((d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0) {
+        used = L"libjxl";
+        ok = DecodeJxl(data, img);
+    }
+    if (!ok) {
+        used = L"Windows codec";
+        ok = DecodeWic(factory, data, img);
+    }
+    if (ok && alpha) {   // put transparency on white
+        for (size_t i = 0; i < img.pixels.size(); i += 4) {
+            int a = img.pixels[i + 3];
+            if (a == 255) continue;
+            for (int k = 0; k < 3; ++k)
+                img.pixels[i + k] = (BYTE)(img.pixels[i + k] * a / 255 + 255 - a);
+        }
+    }
+    return ok;
+}
+
+// ================================================================ 7-Zip interfaces
+
+#define SEVENZIP_IID(name, group, id) \
+    static const GUID name = { 0x23170f69, 0x40c1, 0x278a, { 0, 0, 0, group, 0, id, 0, 0 } }
+
+SEVENZIP_IID(IID_SeqInStream, 3, 0x01);
+SEVENZIP_IID(IID_SeqOutStream, 3, 0x02);
+SEVENZIP_IID(IID_InStream_, 3, 0x03);
+SEVENZIP_IID(IID_Progress_, 0, 0x05);
+SEVENZIP_IID(IID_InArchive_, 6, 0x60);
+SEVENZIP_IID(IID_ExtractCallback_, 6, 0x20);
+
+struct ISeqInStream : IUnknown {
+    STDMETHOD(Read)(void* data, UINT32 size, UINT32* processed) = 0;
+};
+struct IInStream_ : ISeqInStream {
+    STDMETHOD(Seek)(INT64 offset, UINT32 origin, UINT64* position) = 0;
+};
+struct ISeqOutStream : IUnknown {
+    STDMETHOD(Write)(const void* data, UINT32 size, UINT32* processed) = 0;
+};
+struct IProgress_ : IUnknown {
+    STDMETHOD(SetTotal)(UINT64 total) = 0;
+    STDMETHOD(SetCompleted)(const UINT64* done) = 0;
+};
+struct IExtractCallback_ : IProgress_ {
+    STDMETHOD(GetStream)(UINT32 index, ISeqOutStream** out, INT32 mode) = 0;
+    STDMETHOD(PrepareOperation)(INT32 mode) = 0;
+    STDMETHOD(SetOperationResult)(INT32 result) = 0;
+};
+struct IInArchive_ : IUnknown {
+    STDMETHOD(Open)(IInStream_* stream, const UINT64* maxCheck, IUnknown* callback) = 0;
+    STDMETHOD(Close)() = 0;
+    STDMETHOD(GetNumberOfItems)(UINT32* count) = 0;
+    STDMETHOD(GetProperty)(UINT32 index, PROPID id, PROPVARIANT* value) = 0;
+    STDMETHOD(Extract)(const UINT32* indices, UINT32 count, INT32 test,
+                       IExtractCallback_* callback) = 0;
+    STDMETHOD(GetArchiveProperty)(PROPID id, PROPVARIANT* value) = 0;
+    STDMETHOD(GetNumberOfProperties)(UINT32* count) = 0;
+    STDMETHOD(GetPropertyInfo)(UINT32 i, BSTR* name, PROPID* id, VARTYPE* type) = 0;
+    STDMETHOD(GetNumberOfArchiveProperties)(UINT32* count) = 0;
+    STDMETHOD(GetArchivePropertyInfo)(UINT32 i, BSTR* name, PROPID* id, VARTYPE* type) = 0;
+};
+
+template <class I>
+struct ComObject : I {
+    LONG refs = 1;
+    virtual ~ComObject() {}
+    virtual bool Supports(REFIID iid) = 0;
+    STDMETHODIMP QueryInterface(REFIID iid, void** out) override
+    {
+        if (iid == IID_IUnknown || Supports(iid)) {
+            *out = static_cast<I*>(this);
+            this->AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&refs); }
+    STDMETHODIMP_(ULONG) Release() override
+    {
+        ULONG n = InterlockedDecrement(&refs);
+        if (!n) delete this;
+        return n;
+    }
+};
+
+struct FileStream : ComObject<IInStream_> {
+    HANDLE file;
+    explicit FileStream(const wchar_t* path)
+    {
+        file = CreateFileW(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    }
+    ~FileStream() override { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+    bool Supports(REFIID iid) override { return iid == IID_InStream_ || iid == IID_SeqInStream; }
+    STDMETHODIMP Read(void* data, UINT32 size, UINT32* processed) override
+    {
+        DWORD got = 0;
+        BOOL ok = ReadFile(file, data, size, &got, nullptr);
+        if (processed) *processed = got;
+        return ok ? S_OK : E_FAIL;
+    }
+    STDMETHODIMP Seek(INT64 offset, UINT32 origin, UINT64* position) override
+    {
+        LARGE_INTEGER move, result;
+        move.QuadPart = offset;
+        if (!SetFilePointerEx(file, move, &result, origin)) return E_FAIL;
+        if (position) *position = result.QuadPart;
+        return S_OK;
+    }
+};
+
+struct MemoryStream : ComObject<ISeqOutStream> {
+    std::vector<BYTE> data;
+    bool Supports(REFIID iid) override { return iid == IID_SeqOutStream; }
+    STDMETHODIMP Write(const void* src, UINT32 size, UINT32* processed) override
+    {
+        if (data.size() + size > 256u * 1024 * 1024) return E_OUTOFMEMORY;
+        const BYTE* p = static_cast<const BYTE*>(src);
+        try { data.insert(data.end(), p, p + size); }
+        catch (...) { return E_OUTOFMEMORY; }
+        if (processed) *processed = size;
+        return S_OK;
+    }
+};
+
+// ================================================================ ZIP archive
+
+typedef HRESULT(WINAPI* CreateObjectFn)(const GUID*, const GUID*, void**);
+
+static CreateObjectFn LoadSevenZip()
+{
+    CreateObjectFn fn;
+    Bind(LoadLocal(L"7z.dll"), fn, "CreateObject");
+    return fn;
+}
+
+static bool IsZip(const wchar_t* path)
+{
+    return lstrcmpiW(PathFindExtensionW(path), L".zip") == 0;
+}
+
+static bool IsImage(const std::wstring& name)
+{
+    if (name.find(L"__MACOSX") != std::wstring::npos) return false;
+    const wchar_t* ext = PathFindExtensionW(name.c_str());
+    for (const wchar_t* e : { L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".gif",
+                              L".bmp", L".tif", L".tiff", L".webp", L".jxl" })
+        if (lstrcmpiW(ext, e) == 0) return true;
+    return false;
+}
+
+struct Entry {
+    UINT32 index;
+    std::wstring name;
+};
+
+struct Archive {
+    IInArchive_* handler = nullptr;
+    std::vector<Entry> pages;
+
+    ~Archive()
+    {
+        if (handler) {
+            handler->Close();
+            handler->Release();
+        }
+    }
+
+    bool Open(const wchar_t* path)
+    {
+        static CreateObjectFn create = LoadSevenZip();
+        if (!create || !IsZip(path)) return false;
+
+        const GUID clsid = { 0x23170f69, 0x40c1, 0x278a,
+                             { 0x10, 0, 0, 0x01, 0x10, 0x01, 0, 0 } };
+        if (create(&clsid, &IID_InArchive_, reinterpret_cast<void**>(&handler)) != S_OK)
+            return false;
+
+        FileStream* stream = new FileStream(path);
+        const UINT64 maxCheck = 1 << 23;
+        bool ok = stream->file != INVALID_HANDLE_VALUE &&
+                  handler->Open(stream, &maxCheck, nullptr) == S_OK;
+        stream->Release();
+        if (!ok) return false;
+
+        UINT32 count = 0;
+        handler->GetNumberOfItems(&count);
+        for (UINT32 i = 0; i < count; ++i) {
+            PROPVARIANT name = {}, isDir = {};
+            handler->GetProperty(i, 3 /* path */, &name);
+            handler->GetProperty(i, 6 /* folder */, &isDir);
+            bool folder = isDir.vt == VT_BOOL && isDir.boolVal != VARIANT_FALSE;
+            if (!folder && name.vt == VT_BSTR && name.bstrVal && IsImage(name.bstrVal))
+                pages.push_back({ i, name.bstrVal });
+            PropVariantClear(&name);
+            PropVariantClear(&isDir);
+        }
+        std::sort(pages.begin(), pages.end(), [](const Entry& a, const Entry& b) {
+            return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+        });
+        return !pages.empty();
+    }
+};
+
+// ================================================================ Dimension probe
+
+// Extracts a single entry into memory, without needing a Session.
+struct ProbeExtractor : ComObject<IExtractCallback_> {
+    UINT32 target;
+    MemoryStream* out;
+    INT32 result = -1;
+
+    explicit ProbeExtractor(UINT32 index) : target(index), out(new MemoryStream) {}
+    ~ProbeExtractor() override { out->Release(); }
+    bool Supports(REFIID iid) override
+    {
+        return iid == IID_ExtractCallback_ || iid == IID_Progress_;
+    }
+    STDMETHODIMP SetTotal(UINT64) override { return S_OK; }
+    STDMETHODIMP SetCompleted(const UINT64*) override { return S_OK; }
+    STDMETHODIMP GetStream(UINT32 index, ISeqOutStream** stream, INT32 mode) override
+    {
+        *stream = nullptr;
+        if (mode == 0 && index == target) {
+            out->AddRef();
+            *stream = out;
+        }
+        return S_OK;
+    }
+    STDMETHODIMP PrepareOperation(INT32) override { return S_OK; }
+    STDMETHODIMP SetOperationResult(INT32 value) override
+    {
+        result = value;
+        return S_OK;
+    }
+};
+
+static bool ProbeJpeg(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.tjInit || !c.tjHeader || !c.tjDestroy) return false;
+    void* tj = c.tjInit();
+    if (!tj) return false;
+    int width = 0, height = 0, sub = 0, space = 0;
+    bool ok = c.tjHeader(tj, data.data(), (unsigned long)data.size(),
+                         &width, &height, &sub, &space) == 0;
+    c.tjDestroy(tj);
+    w = width;
+    h = height;
+    return ok;
+}
+
+static bool ProbePng(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.pngBegin || !c.pngFree) return false;
+    PngImage png = {};
+    png.version = 1;
+    if (!c.pngBegin(&png, data.data(), data.size())) return false;
+    w = png.width;
+    h = png.height;
+    c.pngFree(&png);
+    return true;
+}
+
+static bool ProbeWebp(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.webpInfo) return false;
+    int width = 0, height = 0;
+    if (!c.webpInfo(data.data(), data.size(), &width, &height)) return false;
+    w = width;
+    h = height;
+    return true;
+}
+
+static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.jxlCreate || !c.jxlDestroy || !c.jxlSubscribe || !c.jxlSetInput ||
+        !c.jxlCloseInput || !c.jxlProcess || !c.jxlGetInfo)
+        return false;
+    void* dec = c.jxlCreate(nullptr);
+    if (!dec) return false;
+
+    bool ok = false;
+    if (c.jxlSubscribe(dec, 0x40) == 0 &&
+        c.jxlSetInput(dec, data.data(), data.size()) == 0) {
+        c.jxlCloseInput(dec);
+        JxlInfo info = {};
+        if (c.jxlProcess(dec) == 0x40 && c.jxlGetInfo(dec, &info) == 0) {
+            w = info.xsize;
+            h = info.ysize;
+            ok = true;
+        }
+    }
+    c.jxlDestroy(dec);
+    return ok;
+}
+
+static bool ProbeWic(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWICImagingFactory* factory = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    UINT width = 0, height = 0;
+
+    bool ok =
+        SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->CreateStream(&stream)) &&
+        SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(data.data()),
+                                               (DWORD)data.size())) &&
+        SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr,
+                                                   WICDecodeMetadataCacheOnDemand, &decoder)) &&
+        SUCCEEDED(decoder->GetFrame(0, &frame)) &&
+        SUCCEEDED(frame->GetSize(&width, &height));
+
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    if (stream) stream->Release();
+    if (factory) factory->Release();
+    if (SUCCEEDED(init)) CoUninitialize();
+    w = width;
+    h = height;
+    return ok;
+}
+
+// Reads the size of the first sorted image without decoding any pixels.
+static bool ProbeDimensions(Archive& archive, SIZE& size)
+{
+    if (!archive.handler || archive.pages.empty()) return false;
+
+    UINT32 index = archive.pages[0].index;
+    ProbeExtractor* callback = new ProbeExtractor(index);
+    HRESULT hr = archive.handler->Extract(&index, 1, 0, callback);
+    std::vector<BYTE> data;
+    if (hr == S_OK && callback->result == 0) data.swap(callback->out->data);
+    callback->Release();
+    if (data.size() < 12) return false;
+
+    const BYTE* d = data.data();
+    long long w = 0, h = 0;
+    bool ok = false;
+    if (d[0] == 0xFF && d[1] == 0xD8)
+        ok = ProbeJpeg(data, w, h);
+    else if (memcmp(d, "\x89PNG", 4) == 0)
+        ok = ProbePng(data, w, h);
+    else if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0)
+        ok = ProbeWebp(data, w, h);
+    else if ((d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0)
+        ok = ProbeJxl(data, w, h);
+    if (!ok) ok = ProbeWic(data, w, h);
+
+    if (!ok || w <= 0 || h <= 0 || w > 65535 || h > 65535) return false;
+    size = { (LONG)w, (LONG)h };
+    return true;
+}
+
+// ================================================================ Background loading
+
+struct Slot {
+    std::shared_ptr<std::vector<BYTE>> bytes;
+    std::shared_ptr<Picture> picture;
+    bool busy = false, failed = false;
+};
+
+struct Session {
+    Archive archive;
+    std::vector<Slot> slots;
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv;
+    std::vector<HANDLE> threads;
+    HWND hwnd = nullptr;
+    size_t want = 0, stored = 0;
+    int boxW = 1, boxH = 1;
+    volatile bool stop = false;
+
+    Session()
+    {
+        InitializeCriticalSection(&cs);
+        InitializeConditionVariable(&cv);
+    }
+    ~Session()
+    {
+        EnterCriticalSection(&cs);
+        stop = true;
+        LeaveCriticalSection(&cs);
+        WakeAllConditionVariable(&cv);
+        for (HANDLE t : threads) {
+            WaitForSingleObject(t, INFINITE);
+            CloseHandle(t);
+        }
+        DeleteCriticalSection(&cs);
+    }
+
+    // True for pages in the cache window: want - 1 .. want + 2.
+    bool Near(size_t p) const
+    {
+        long long delta = (long long)p - (long long)want;
+        return delta >= -1 && delta <= 2;
+    }
+
+    // First page of the window, most urgent first, that matches; slots.size() if none.
+    template <class Pred>
+    size_t FirstInWindow(Pred pred) const
+    {
+        for (int step : { 0, 1, 2, -1 }) {
+            size_t p = want + (size_t)step;   // before page 0 this wraps out of range
+            if (p < slots.size() && pred(slots[p])) return p;
+        }
+        return slots.size();
+    }
+
+    void SetBox(SIZE box)
+    {
+        EnterCriticalSection(&cs);
+        boxW = std::max(1, (int)box.cx);
+        boxH = std::max(1, (int)box.cy);
+        LeaveCriticalSection(&cs);
+    }
+
+    void Deliver(size_t page, std::vector<BYTE>& data, bool ok)
+    {
+        EnterCriticalSection(&cs);
+        Slot& s = slots[page];
+        if (!ok || data.empty()) {
+            s.failed = true;
+        } else if (!s.bytes && (stored + data.size() <= (kCacheMB << 20) || Near(page))) {
+            stored += data.size();
+            s.bytes = std::make_shared<std::vector<BYTE>>();
+            s.bytes->swap(data);
+        }
+        LeaveCriticalSection(&cs);
+        WakeAllConditionVariable(&cv);
+    }
+
+    void Extract(size_t page);
+    void ExtractLoop();
+    void DecodeLoop();
+
+    static DWORD WINAPI ExtractThread(void* p)
+    {
+        try { static_cast<Session*>(p)->ExtractLoop(); } catch (...) { Log(L"Extract error"); }
+        return 0;
+    }
+    static DWORD WINAPI DecodeThread(void* p)
+    {
+        static_cast<Session*>(p)->DecodeLoop();
+        return 0;
+    }
+
+    bool Open(const wchar_t* path, HWND window, SIZE box)
+    {
+        if (!archive.Open(path)) return false;
+        GetCodecs();
+        hwnd = window;
+        SetBox(box);
+        slots.resize(archive.pages.size());
+
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        int decoders = std::clamp((int)si.dwNumberOfProcessors - 1, 1, 3);
+        threads.push_back(CreateThread(nullptr, 0, ExtractThread, this, 0, nullptr));
+        for (int i = 0; i < decoders; ++i)
+            threads.push_back(CreateThread(nullptr, 0, DecodeThread, this, 0, nullptr));
+        Log(L"Opened " + std::wstring(path));
+        return true;
+    }
+
+    std::shared_ptr<Picture> Request(size_t page)
+    {
+        EnterCriticalSection(&cs);
+        want = page;
+        for (size_t i = 0; i < slots.size(); ++i)
+            if (!Near(i)) slots[i].picture.reset();
+        std::shared_ptr<Picture> result = slots[page].picture;
+        LeaveCriticalSection(&cs);
+        WakeAllConditionVariable(&cv);
+        return result;
+    }
+
+    std::shared_ptr<Picture> Wait(size_t page)
+    {
+        EnterCriticalSection(&cs);
+        while (!slots[page].picture && !slots[page].failed)
+            SleepConditionVariableCS(&cv, &cs, INFINITE);
+        std::shared_ptr<Picture> result = slots[page].picture;
+        LeaveCriticalSection(&cs);
+        return result;
+    }
+};
+
+struct Extractor : ComObject<IExtractCallback_> {
+    Session* session;
+    UINT32 target;
+    size_t page;
+    MemoryStream* out = nullptr;
+
+    Extractor(Session* s, UINT32 index, size_t p) : session(s), target(index), page(p) {}
+    ~Extractor() override { if (out) out->Release(); }
+    bool Supports(REFIID iid) override
+    {
+        return iid == IID_ExtractCallback_ || iid == IID_Progress_;
+    }
+    STDMETHODIMP SetTotal(UINT64) override { return S_OK; }
+    STDMETHODIMP SetCompleted(const UINT64*) override { return session->stop ? E_ABORT : S_OK; }
+    STDMETHODIMP GetStream(UINT32 index, ISeqOutStream** stream, INT32 mode) override
+    {
+        *stream = nullptr;
+        if (session->stop) return E_ABORT;
+        if (mode == 0 && index == target && !out) {
+            out = new MemoryStream;
+            out->AddRef();
+            *stream = out;
+        }
+        return S_OK;
+    }
+    STDMETHODIMP PrepareOperation(INT32) override { return S_OK; }
+    STDMETHODIMP SetOperationResult(INT32 result) override
+    {
+        if (out) {
+            session->Deliver(page, out->data, result == 0);
+            out->Release();
+            out = nullptr;
+        }
+        return S_OK;
+    }
+};
+
+void Session::Extract(size_t page)
+{
+    UINT32 index = archive.pages[page].index;
+    Extractor* callback = new Extractor(this, index, page);
+    archive.handler->Extract(&index, 1, 0, callback);
+    callback->Release();
+}
+
+void Session::ExtractLoop()
+{
+    for (;;) {
+        size_t page;
+        EnterCriticalSection(&cs);
+        for (;;) {
+            if (stop) {
+                LeaveCriticalSection(&cs);
+                return;
+            }
+            page = FirstInWindow([](const Slot& s) {
+                return !s.bytes && !s.picture && !s.failed;
+            });
+            if (page < slots.size()) break;
+            SleepConditionVariableCS(&cv, &cs, INFINITE);
+        }
+        LeaveCriticalSection(&cs);
+
+        Extract(page);
+
+        EnterCriticalSection(&cs);
+        if (!stop && !slots[page].bytes && Near(page)) slots[page].failed = true;
+        LeaveCriticalSection(&cs);
+        WakeAllConditionVariable(&cv);
+    }
+}
+
+void Session::DecodeLoop()
+{
+    HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWICImagingFactory* factory = nullptr;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_PPV_ARGS(&factory));
+
+    EnterCriticalSection(&cs);
+    while (!stop) {
+        size_t page = FirstInWindow([](const Slot& s) {
+            return s.bytes && !s.picture && !s.busy && !s.failed;
+        });
+        if (page == slots.size()) {
+            SleepConditionVariableCS(&cv, &cs, INFINITE);
+            continue;
+        }
+        slots[page].busy = true;
+        std::shared_ptr<std::vector<BYTE>> bytes = slots[page].bytes;
+        int w = boxW, h = boxH;
+        LeaveCriticalSection(&cs);
+
+        std::shared_ptr<Picture> picture;
+        const wchar_t* used = L"none";
+        ULONGLONG start = GetTickCount64();
+        try {
+            picture = std::make_shared<Picture>();
+            if (Decode(factory, *bytes, picture->full, used))
+                Shrink(factory, *picture, w, h);
+            else
+                picture.reset();
+        } catch (...) {
+            picture.reset();
+        }
+        Log(L"Page " + std::to_wstring(page + 1) + L": " + used + L", " +
+            std::to_wstring(GetTickCount64() - start) + L" ms" +
+            (picture ? L"" : L", FAILED"));
+
+        EnterCriticalSection(&cs);
+        slots[page].busy = false;
+        if (!picture) slots[page].failed = true;
+        else if (Near(page)) slots[page].picture = picture;
+        if (stored > (kCacheMB << 20) && slots[page].bytes) {
+            stored -= slots[page].bytes->size();
+            slots[page].bytes.reset();
+        }
+        if (page == want) PostMessageW(hwnd, kPageReady, page, 0);
+        WakeAllConditionVariable(&cv);
+    }
+    LeaveCriticalSection(&cs);
+
+    if (factory) factory->Release();
+    if (SUCCEEDED(init)) CoUninitialize();
+}
+
+// ================================================================ Viewer
+
+struct Viewer {
+    std::unique_ptr<Session> session;
+    std::shared_ptr<Picture> shown;
+    size_t page = 0;
+    std::wstring message;
+    int wheel = 0;
+    bool counter = false;
+    POINT last = {};
+    HHOOK keys = nullptr;         // keyboard interception
+
+    RECT view = {};               // the fitted image, client coordinates
+    bool zooming = false;         // true while the button is held
+    int panX = 0, panY = 0;       // zoomed image offset inside the viewer (never > 0)
+};
+
+static MONITORINFO Monitor(HWND hwnd)
+{
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    return mi;
+}
+
+// The area pages are pre-scaled for: the client area, or the monitor if still empty.
+static SIZE Box(HWND hwnd)
+{
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    if (IsRectEmpty(&rc)) rc = Monitor(hwnd).rcMonitor;
+    return { Width(rc), Height(rc) };
+}
+
+// ================================================================ Drawing
+
+// Centers the image in the client area, shrinking it if needed but never enlarging.
+static RECT FitRect(const RECT& client, const Image& img)
+{
+    SIZE s = Scaled(img, std::min(1.0, FitScale(img, client.right, client.bottom)));
+    LONG x = (client.right - s.cx) / 2, y = (client.bottom - s.cy) / 2;
+    return { x, y, x + s.cx, y + s.cy };
+}
+
+// Recalculates the fitted image box for the current image and client size.
+static void LockView(HWND hwnd, Viewer* v)
+{
+    SetRectEmpty(&v->view);
+    if (!v->shown) return;
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    if (!IsRectEmpty(&rc)) v->view = FitRect(rc, v->shown->full);
+}
+
+// True if the fitted image leaves empty space inside the client area.
+static bool CanZoom(const RECT& view, const RECT& client)
+{
+    return !IsRectEmpty(&view) &&
+           (Width(view) < Width(client) || Height(view) < Height(client));
+}
+
+static BITMAPINFO DibInfo(int width, int height)
+{
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = width;
+    bi.bmiHeader.biHeight = -height;   // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    return bi;
+}
+
+static void Draw(HDC dc, const Image& img, const RECT& dst)
+{
+    BITMAPINFO bi = DibInfo(img.width, img.height);
+    int w = Width(dst), h = Height(dst);
+    bool exact = w == img.width && h == img.height;
+    SetStretchBltMode(dc, exact ? COLORONCOLOR : HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, nullptr);
+    StretchDIBits(dc, dst.left, dst.top, w, h, 0, 0, img.width, img.height,
+                  img.pixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+}
+
+typedef BOOL(WINAPI* AlphaBlendFn)(HDC, int, int, int, int, HDC, int, int, int, int,
+                                   BLENDFUNCTION);
+
+// Loaded at run time, so msimg32 is not needed on the linker command line.
+static AlphaBlendFn LoadAlphaBlend()
+{
+    AlphaBlendFn fn;
+    Bind(LoadLibraryExW(L"msimg32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
+         fn, "AlphaBlend");
+    return fn;
+}
+
+// Darkens an area with 50% transparent black.
+static void ShadeRect(HDC dc, const RECT& box)
+{
+    static AlphaBlendFn blend = LoadAlphaBlend();
+    bool done = false;
+
+    if (blend) {
+        HDC source = CreateCompatibleDC(dc);
+        BITMAPINFO bi = DibInfo(1, 1);
+        void* bits = nullptr;
+        HBITMAP pixel = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (source && pixel && bits) {
+            *static_cast<DWORD*>(bits) = 0;   // black
+            HGDIOBJ old = SelectObject(source, pixel);
+            BLENDFUNCTION mode = { AC_SRC_OVER, 0, 128, 0 };
+            done = blend(dc, box.left, box.top, Width(box), Height(box),
+                         source, 0, 0, 1, 1, mode) != FALSE;
+            SelectObject(source, old);
+        }
+        if (pixel) DeleteObject(pixel);
+        if (source) DeleteDC(source);
+    }
+    // Fallback keeps the text readable if blending is unavailable.
+    if (!done) FillRect(dc, &box, (HBRUSH)GetStockObject(BLACK_BRUSH));
+}
+
+// Bottom of the part of the window that is really visible, in client coordinates.
+// This asks the window's own DC: the paint buffer knows nothing about clipping.
+static LONG VisibleBottom(HWND hwnd, const RECT& client)
+{
+    LONG bottom = client.bottom;
+
+    HDC window = GetDC(hwnd);
+    if (window) {
+        RECT clip = {};
+        int region = GetClipBox(window, &clip);
+        if (region == SIMPLEREGION || region == COMPLEXREGION)
+            bottom = std::min(bottom, clip.bottom);
+        ReleaseDC(hwnd, window);
+    }
+
+    // The window may also hang below the edge of the monitor.
+    RECT screen = Monitor(hwnd).rcMonitor;
+    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&screen), 2);
+    bottom = std::min(bottom, screen.bottom);
+
+    return bottom > client.top ? bottom : client.bottom;
+}
+
+static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
+{
+    std::wstring text = v->message;
+    if (text.empty() && v->counter && v->session)
+        text = std::to_wstring(v->page + 1) + L" / " +
+               std::to_wstring(v->session->slots.size());
+    if (text.empty()) return;
+
+    NONCLIENTMETRICSW metrics = {};
+    metrics.cbSize = sizeof(metrics);
+    HFONT font = nullptr;
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0))
+        font = CreateFontIndirectW(&metrics.lfMessageFont);
+    HGDIOBJ old = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+
+    // Padding follows the active font, so it scales with DPI and system text size.
+    TEXTMETRICW tm = {};
+    GetTextMetricsW(dc, &tm);
+    int padX = std::max(1L, tm.tmAveCharWidth);
+    int padY = std::max<long>(2, tm.tmDescent);
+
+    RECT measured = {};
+    DrawTextW(dc, text.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+
+    // Centered, flush with the visible bottom edge, and never larger than that area.
+    int w = std::min(Width(measured) + padX * 2, Width(rc));
+    int h = std::min(Height(measured) + padY * 2, Height(rc));
+    RECT box;
+    box.left = rc.left + (Width(rc) - w) / 2;
+    box.right = box.left + w;
+    box.bottom = rc.bottom;
+    box.top = box.bottom - h;
+
+    ShadeRect(dc, box);
+
+    RECT inner = box;
+    if (w > padX * 2) InflateRect(&inner, -padX, 0);
+    int oldMode = SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    DrawTextW(dc, text.c_str(), -1, &inner,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SetBkMode(dc, oldMode);
+
+    SelectObject(dc, old);
+    if (font) DeleteObject(font);
+}
+
+static void Paint(HWND hwnd, Viewer* v)
+{
+    PAINTSTRUCT ps;
+    HDC screen = BeginPaint(hwnd, &ps);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    if (!IsRectEmpty(&rc)) {
+        HDC dc = CreateCompatibleDC(screen);
+        HBITMAP buffer = CreateCompatibleBitmap(screen, rc.right, rc.bottom);
+        HGDIOBJ old = SelectObject(dc, buffer);
+        FillRect(dc, &rc, GetSysColorBrush(kBackColor));
+
+        if (v->zooming && v->shown) {
+            const Image& img = v->shown->full;
+            SIZE s = Scaled(img, CoverScale(img, Width(rc), Height(rc)));
+            RECT dst = { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy };
+            Draw(dc, img, dst);
+        } else {
+            if (v->shown && !IsRectEmpty(&v->view)) {
+                const Image& fit = v->shown->fit;
+                bool useFit = !fit.pixels.empty() && fit.width >= Width(v->view);
+                Draw(dc, useFit ? fit : v->shown->full, v->view);
+            }
+            RECT area = rc;
+            area.bottom = VisibleBottom(hwnd, rc);
+            DrawCounter(dc, area, v);
+        }
+
+        BitBlt(screen, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        DeleteObject(buffer);
+        DeleteDC(dc);
+    }
+    EndPaint(hwnd, &ps);
+}
+
+// ================================================================ Cover-fill zoom
+
+// Maps the cursor position inside the client area to the zoomed image offset.
+static void UpdateZoom(HWND hwnd, Viewer* v)
+{
+    if (!v->zooming || !v->shown) return;
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    if (IsRectEmpty(&rc)) return;
+
+    const Image& img = v->shown->full;
+    SIZE s = Scaled(img, CoverScale(img, Width(rc), Height(rc)));
+
+    POINT p;
+    GetCursorPos(&p);
+    ScreenToClient(hwnd, &p);
+
+    double tx = std::clamp((double)p.x / std::max(1, Width(rc) - 1), 0.0, 1.0);
+    double ty = std::clamp((double)p.y / std::max(1, Height(rc) - 1), 0.0, 1.0);
+    int px = -(int)(tx * (s.cx - Width(rc)) + 0.5);
+    int py = -(int)(ty * (s.cy - Height(rc)) + 0.5);
+
+    if (px != v->panX || py != v->panY) {
+        v->panX = px;
+        v->panY = py;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+static void BeginZoom(HWND hwnd, Viewer* v)
+{
+    if (v->zooming || !v->shown) return;
+
+    POINT p;
+    GetCursorPos(&p);
+    ScreenToClient(hwnd, &p);
+    if (!PtInRect(&v->view, p)) return;     // click was beside the image
+
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    if (!CanZoom(v->view, rc)) return;
+
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (GetForegroundWindow() != root) SetForegroundWindow(root);
+
+    v->zooming = true;
+    SetCapture(hwnd);
+    UpdateZoom(hwnd, v);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void EndZoom(HWND hwnd, Viewer* v)
+{
+    // Cleared first: ReleaseCapture sends WM_CAPTURECHANGED straight back to us.
+    v->zooming = false;
+    v->panX = v->panY = 0;
+    if (GetCapture() == hwnd) ReleaseCapture();
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// ================================================================ Pages
+
+static void ShowCounter(HWND hwnd, Viewer* v)
+{
+    v->counter = true;
+    SetTimer(hwnd, kCounterTimer, kCounterMs, nullptr);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Tells Opus the image size changed, so it can resize the viewer window.
+static void NotifySize(HWND hwnd, Viewer* v)
+{
+    if (!v->shown) return;
+    DVPNMSIZECHANGE nm = {};
+    nm.hdr.hwndFrom = hwnd;
+    nm.hdr.idFrom = static_cast<UINT_PTR>(GetDlgCtrlID(hwnd));
+    nm.hdr.code = static_cast<UINT>(DVPN_SIZECHANGE);
+    nm.szSize = { v->shown->full.width, v->shown->full.height };
+    SendMessageW(GetParent(hwnd), WM_NOTIFY, nm.hdr.idFrom, reinterpret_cast<LPARAM>(&nm));
+}
+
+static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
+{
+    // Drop everything that belonged to the previous image before switching.
+    SetRectEmpty(&v->view);
+    v->panX = v->panY = 0;
+
+    v->shown = picture;
+    v->message.clear();
+    LockView(hwnd, v);
+    NotifySize(hwnd, v);   // before painting; a resize arrives as WM_SIZE
+    UpdateZoom(hwnd, v);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
+}
+
+static void GoTo(HWND hwnd, Viewer* v, long long page)
+{
+    if (!v->session) return;
+    page = std::clamp(page, 0LL, (long long)v->session->slots.size() - 1);
+    if (page == (long long)v->page) return;
+    v->page = (size_t)page;
+    v->message.clear();
+    std::shared_ptr<Picture> picture = v->session->Request(v->page);
+    if (picture) Display(hwnd, v, picture);
+    else PostMessageW(hwnd, kPageReady, v->page, 0);
+}
+
+// Moves by pages. Stepping past either end asks Opus for the neighbouring file.
+static void StepPage(HWND hwnd, Viewer* v, long long step)
+{
+    if (!v->session || step == 0) return;
+
+    if (step < 0 ? v->page == 0 : v->page + 1 >= v->session->slots.size()) {
+        v->wheel = 0;
+        PostMessageW(hwnd, kTurnFile,
+                     step < 0 ? DVIEWERACTION_PREV : DVIEWERACTION_NEXT, 0);
+        return;
+    }
+    GoTo(hwnd, v, (long long)v->page + step);
+    ShowCounter(hwnd, v);
+}
+
+// Returns false only when there is no archive, so Opus can handle the wheel.
+static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
+{
+    if (!v->session) return false;
+    v->wheel += GET_WHEEL_DELTA_WPARAM(wp);
+    int notches = v->wheel / WHEEL_DELTA;
+    v->wheel %= WHEEL_DELTA;
+    if (notches) StepPage(hwnd, v, -notches);
+    return true;
+}
+
+// False leaves the key (Space included) to Opus / QuickShow.
+static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key)
+{
+    if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 || !v->session) return false;
+
+    switch (key) {
+    case VK_ESCAPE:
+        if (!v->zooming) return false;   // let Opus close the viewer as usual
+        EndZoom(hwnd, v);
+        return true;
+    case VK_LEFT: case VK_UP: case VK_PRIOR: case VK_BACK:
+        StepPage(hwnd, v, -1);
+        return true;
+    case VK_RIGHT: case VK_DOWN: case VK_NEXT:
+        StepPage(hwnd, v, 1);
+        return true;
+    case VK_HOME: case VK_END: {
+        // Jumps stay inside the current archive.
+        long long target = key == VK_HOME ? 0 : (long long)v->session->slots.size() - 1;
+        if (target == (long long)v->page) return v->zooming;
+        GoTo(hwnd, v, target);
+        ShowCounter(hwnd, v);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+// ================================================================ Keyboard hook
+
+// Finds the plugin viewer that a key message belongs to.
+static HWND ViewerFor(HWND target)
+{
+    if (!target) return nullptr;
+    wchar_t cls[64] = {};
+    GetClassNameW(target, cls, 64);
+    if (lstrcmpW(cls, kClass) == 0) return target;
+    if (lstrcmpiW(cls, L"Edit") == 0) return nullptr;
+
+    HWND root = GetAncestor(target, GA_ROOT);
+    GetClassNameW(root, cls, 64);
+    if (lstrcmpiW(cls, L"dopus.viewpicframe") != 0) return nullptr;
+    return FindWindowExW(root, nullptr, kClass, nullptr);
+}
+
+// Sees key presses before Opus turns them into its own shortcuts.
+static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
+{
+    MSG* m = reinterpret_cast<MSG*>(lp);
+    if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN &&
+        m->wParam != VK_SPACE) {
+        HWND viewer = ViewerFor(m->hwnd);
+        Viewer* v = viewer
+            ? reinterpret_cast<Viewer*>(GetWindowLongPtrW(viewer, GWLP_USERDATA)) : nullptr;
+        if (v && HandleKey(viewer, v, m->wParam)) m->message = WM_NULL;   // consumed
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+// ================================================================ Loading
+
+static void Clear(HWND hwnd, Viewer* v)
+{
+    KillTimer(hwnd, kCounterTimer);
+    EndZoom(hwnd, v);
+    v->session.reset();
+    v->shown.reset();
+    SetRectEmpty(&v->view);
+    v->page = 0;
+    v->wheel = 0;
+    v->counter = false;
+    v->message.clear();
+}
+
+static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
+{
+    Clear(hwnd, v);
+    if (!path) return FALSE;
+    v->session.reset(new Session);
+    if (!v->session->Open(path, hwnd, Box(hwnd))) {
+        v->session.reset();
+        return FALSE;
+    }
+    std::shared_ptr<Picture> first = v->session->Wait(0);
+    if (!first) {
+        Clear(hwnd, v);
+        return FALSE;
+    }
+    Display(hwnd, v, first);
+    return TRUE;
+}
+
+// ================================================================ Viewer window
+
+static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    Viewer* v = reinterpret_cast<Viewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(new Viewer));
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if (!v) return DefWindowProcW(hwnd, msg, wp, lp);
+
+    switch (msg) {
+    case WM_CREATE:
+        GetCursorPos(&v->last);
+        v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
+        if (!v->keys) Log(L"Keyboard hook failed " + std::to_wstring(GetLastError()));
+        return 0;
+
+    case DVPLUGINMSG_LOADW:
+        return Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
+
+    case kTurnFile: {
+        // Opus may load another file or destroy this window during the call,
+        // so v must not be used afterwards.
+        NMHDR nmh = { hwnd, static_cast<UINT_PTR>(wp), static_cast<UINT>(DVPN_BUTTONACTION) };
+        SendMessageW(GetParent(hwnd), WM_NOTIFY, nmh.idFrom,
+                     reinterpret_cast<LPARAM>(&nmh));
+        return 0;
+    }
+
+    case kPageReady: {
+        if (!v->session || wp != v->page) return 0;
+        Session* s = v->session.get();
+        EnterCriticalSection(&s->cs);
+        std::shared_ptr<Picture> picture = s->slots[v->page].picture;
+        bool failed = s->slots[v->page].failed;
+        LeaveCriticalSection(&s->cs);
+        if (picture && picture != v->shown) {
+            Display(hwnd, v, picture);
+        } else if (failed) {
+            v->shown.reset();
+            SetRectEmpty(&v->view);
+            v->message = L"Cannot display " + s->archive.pages[v->page].name;
+            EndZoom(hwnd, v);
+        }
+        return 0;
+    }
+
+    case DVPLUGINMSG_GETIMAGEINFOW: {
+        VIEWERPLUGINFILEINFOW* info = reinterpret_cast<VIEWERPLUGINFILEINFOW*>(lp);
+        if (!info || !v->shown) return FALSE;
+        info->dwFlags |= DVPFIF_CanReturnViewer;
+        info->wMajorType = DVPMajorType_Image;
+        info->wMinorType = 0;
+        info->szImageSize = { v->shown->full.width, v->shown->full.height };
+        info->iNumBits = 24;
+        return TRUE;
+    }
+
+    case DVPLUGINMSG_GETPICSIZE:
+    case DVPLUGINMSG_GETORIGINALPICSIZE:
+    case DVPLUGINMSG_GETEFFECTIVEPICSIZE: {
+        if (!v->shown) return FALSE;
+        SIZE* size = reinterpret_cast<SIZE*>(lp);
+        int* bits = reinterpret_cast<int*>(wp);
+        if (size) *size = { v->shown->full.width, v->shown->full.height };
+        if (bits) *bits = 24;
+        return TRUE;
+    }
+
+    case DVPLUGINMSG_GETCAPABILITIES:
+        return VPCAPABILITY_WANTFOCUS | VPCAPABILITY_WANTMOUSEWHEEL |
+               VPCAPABILITY_HASACCELERATORS;
+
+    case DVPLUGINMSG_TRANSLATEACCEL: {
+        MSG* m = reinterpret_cast<MSG*>(lp);
+        return m && m->message == WM_KEYDOWN && HandleKey(hwnd, v, m->wParam);
+    }
+
+    case DVPLUGINMSG_CLEAR:
+    case DVPLUGINMSG_CLEARFORDELETE:
+        Clear(hwnd, v);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return TRUE;
+
+    case DVPLUGINMSG_MOUSEWHEEL:
+        return HandleWheel(hwnd, v, wp) ? TRUE : FALSE;
+
+    case WM_MOUSEWHEEL:
+        if (HandleWheel(hwnd, v, wp)) return 0;
+        break;
+
+    case WM_LBUTTONDOWN:
+        SetFocus(hwnd);
+        GetCursorPos(&v->last);
+        BeginZoom(hwnd, v);
+        return 0;
+
+    case WM_LBUTTONUP:
+        EndZoom(hwnd, v);
+        UpdateWindow(hwnd);
+        return 0;
+
+    case WM_CAPTURECHANGED:
+        if (v->zooming) EndZoom(hwnd, v);
+        return 0;
+
+    case WM_MOUSEMOVE: {
+        POINT now;
+        GetCursorPos(&now);
+        if (now.x == v->last.x && now.y == v->last.y) return 0;
+        v->last = now;
+        if (v->zooming) UpdateZoom(hwnd, v);
+        else ShowCounter(hwnd, v);
+        return 0;
+    }
+
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS;
+
+    case WM_KEYDOWN:
+        if (HandleKey(hwnd, v, wp)) return 0;
+        break;
+
+    case WM_TIMER:
+        if (wp == kCounterTimer) {
+            KillTimer(hwnd, kCounterTimer);
+            v->counter = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+
+    case DVPLUGINMSG_RESIZE:
+    case DVPLUGINMSG_REDRAW:
+    case WM_SIZE:
+        if (v->session) v->session->SetBox(Box(hwnd));   // pre-scale later pages
+        LockView(hwnd, v);
+        UpdateZoom(hwnd, v);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT:
+        Paint(hwnd, v);
+        return 0;
+
+    case WM_DESTROY:
+        if (v->keys) UnhookWindowsHookEx(v->keys);
+        v->keys = nullptr;
+        Clear(hwnd, v);
+        return 0;
+
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        delete v;
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ================================================================ Plugin exports
+
+static void Copy(LPWSTR dst, UINT cch, const wchar_t* src)
+{
+    if (dst && cch) lstrcpynW(dst, src, cch);
+}
+
+PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
+{
+    if (!info) return FALSE;
+    info->dwFlags = DVPFIF_ExtensionsOnly | DVPFIF_NoThumbnails;
+    info->dwVersionHigh = MAKELONG(0, 1);
+    info->dwVersionLow = 0;
+    Copy(info->lpszHandleExts, info->cchHandleExtsMax, L".zip");
+    Copy(info->lpszName, info->cchNameMax, L"ZIP Image Viewer");
+    Copy(info->lpszDescription, info->cchDescriptionMax, L"Views images inside ZIP files");
+    Copy(info->lpszCopyright, info->cchCopyrightMax, L"");
+    Copy(info->lpszURL, info->cchURLMax, L"");
+    info->uiMajorFileType = DVPMajorType_Image;
+    info->idPlugin = kPluginGuid;
+    return TRUE;
+}
+
+PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND, LPWSTR name, LPVIEWERPLUGINFILEINFOW info, HANDLE)
+{
+    if (!name || !info) return FALSE;
+    Archive archive;
+    SIZE size = {};
+    try {
+        if (!archive.Open(name)) return FALSE;
+        if (!ProbeDimensions(archive, size)) size = {};
+    } catch (...) {
+        return FALSE;
+    }
+    info->dwFlags |= DVPFIF_CanReturnViewer;
+    info->wMajorType = DVPMajorType_Image;
+    info->wMinorType = 0;
+    info->szImageSize = size;
+    info->iNumBits = size.cx ? 24 : 0;
+    return TRUE;
+}
+
+PLUGIN_EXPORT HWND DVP_CreateViewer(HWND parent, LPRECT rc, DWORD flags)
+{
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = ViewerProc;
+    wc.hInstance = g_module;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = kClass;
+    RegisterClassW(&wc);
+
+    DWORD exStyle = (flags & DVPCVF_Border) ? WS_EX_CLIENTEDGE : 0;
+    return CreateWindowExW(exStyle, kClass, L"", WS_CHILD | WS_VISIBLE,
+                           rc->left, rc->top, Width(*rc), Height(*rc),
+                           parent, nullptr, g_module, nullptr);
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
+{
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_module = instance;
+        DisableThreadLibraryCalls(instance);
+    } else if (reason == DLL_PROCESS_DETACH && !reserved) {
+        UnregisterClassW(kClass, instance);
+    }
+    return TRUE;
+}
