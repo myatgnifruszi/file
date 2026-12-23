@@ -14,7 +14,7 @@
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
-#include <wincodec.h>
+#include <wincodec.h>   // used only for downscaling in Shrink()
 #include <stdint.h>
 #include <algorithm>
 #include <memory>
@@ -282,37 +282,6 @@ static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
     return ok;
 }
 
-static bool DecodeWic(IWICImagingFactory* factory, const std::vector<BYTE>& data, Image& img)
-{
-    if (!factory) return false;
-    IWICStream* stream = nullptr;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    IWICFormatConverter* converter = nullptr;
-    UINT w = 0, h = 0;
-
-    bool ok =
-        SUCCEEDED(factory->CreateStream(&stream)) &&
-        SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(data.data()),
-                                               (DWORD)data.size())) &&
-        SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr,
-                                                   WICDecodeMetadataCacheOnDemand, &decoder)) &&
-        SUCCEEDED(decoder->GetFrame(0, &frame)) &&
-        SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
-        SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppBGRA,
-                                        WICBitmapDitherTypeNone, nullptr, 0.0,
-                                        WICBitmapPaletteTypeCustom)) &&
-        SUCCEEDED(converter->GetSize(&w, &h)) && img.Allocate(w, h) &&
-        SUCCEEDED(converter->CopyPixels(nullptr, w * 4, (UINT)img.pixels.size(),
-                                        img.pixels.data()));
-
-    if (converter) converter->Release();
-    if (frame) frame->Release();
-    if (decoder) decoder->Release();
-    if (stream) stream->Release();
-    return ok;
-}
-
 static void Shrink(IWICImagingFactory* factory, Picture& pic, int boxW, int boxH)
 {
     const Image& src = pic.full;
@@ -337,7 +306,7 @@ static void Shrink(IWICImagingFactory* factory, Picture& pic, int boxW, int boxH
     if (bitmap) bitmap->Release();
 }
 
-static bool Decode(IWICImagingFactory* factory, const std::vector<BYTE>& data, Image& img)
+static bool Decode(const std::vector<BYTE>& data, Image& img)
 {
     if (data.size() < 12) return false;
     const BYTE* d = data.data();
@@ -345,7 +314,7 @@ static bool Decode(IWICImagingFactory* factory, const std::vector<BYTE>& data, I
 
     if (d[0] == 0xFF && d[1] == 0xD8) {
         ok = DecodeJpeg(data, img);
-        if (ok) alpha = false;
+        alpha = false;
     } else if (memcmp(d, "\x89PNG", 4) == 0) {
         ok = DecodePng(data, img);
     } else if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0) {
@@ -353,8 +322,9 @@ static bool Decode(IWICImagingFactory* factory, const std::vector<BYTE>& data, I
     } else if ((d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0) {
         ok = DecodeJxl(data, img);
     }
-    if (!ok) ok = DecodeWic(factory, data, img);
-    if (ok && alpha) {   // put transparency on white
+    if (!ok) return false;
+
+    if (alpha) {   // put transparency on white
         for (size_t i = 0; i < img.pixels.size(); i += 4) {
             int a = img.pixels[i + 3];
             if (a == 255) continue;
@@ -362,7 +332,7 @@ static bool Decode(IWICImagingFactory* factory, const std::vector<BYTE>& data, I
                 img.pixels[i + k] = (BYTE)(img.pixels[i + k] * a / 255 + 255 - a);
         }
     }
-    return ok;
+    return true;
 }
 
 // ================================================================ 7-Zip interfaces
@@ -649,36 +619,6 @@ static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
     return ok;
 }
 
-static bool ProbeWic(const std::vector<BYTE>& data, long long& w, long long& h)
-{
-    HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    IWICImagingFactory* factory = nullptr;
-    IWICStream* stream = nullptr;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    UINT width = 0, height = 0;
-
-    bool ok =
-        SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                   IID_PPV_ARGS(&factory))) &&
-        SUCCEEDED(factory->CreateStream(&stream)) &&
-        SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(data.data()),
-                                               (DWORD)data.size())) &&
-        SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr,
-                                                   WICDecodeMetadataCacheOnDemand, &decoder)) &&
-        SUCCEEDED(decoder->GetFrame(0, &frame)) &&
-        SUCCEEDED(frame->GetSize(&width, &height));
-
-    if (frame) frame->Release();
-    if (decoder) decoder->Release();
-    if (stream) stream->Release();
-    if (factory) factory->Release();
-    if (SUCCEEDED(init)) CoUninitialize();
-    w = width;
-    h = height;
-    return ok;
-}
-
 // Reads the size of the first sorted image without decoding any pixels.
 static bool ProbeDimensions(Archive& archive, SIZE& size)
 {
@@ -703,7 +643,6 @@ static bool ProbeDimensions(Archive& archive, SIZE& size)
         ok = ProbeWebp(data, w, h);
     else if ((d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0)
         ok = ProbeJxl(data, w, h);
-    if (!ok) ok = ProbeWic(data, w, h);
 
     if (!ok || w <= 0 || h <= 0 || w > 65535 || h > 65535) return false;
     size = { (LONG)w, (LONG)h };
@@ -917,6 +856,7 @@ void Session::ExtractLoop()
 
 void Session::DecodeLoop()
 {
+    // WIC is used here only by Shrink().
     HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IWICImagingFactory* factory = nullptr;
     CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -939,7 +879,7 @@ void Session::DecodeLoop()
         std::shared_ptr<Picture> picture;
         try {
             picture = std::make_shared<Picture>();
-            if (Decode(factory, *bytes, picture->full))
+            if (Decode(*bytes, picture->full))
                 Shrink(factory, *picture, w, h);
             else
                 picture.reset();
