@@ -16,6 +16,7 @@
 #include <shlwapi.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <algorithm>
 #include <initializer_list>
@@ -36,10 +37,12 @@ extern "C" {
 
 // ================================================================ Settings
 
-static const UINT kCounterMs = 100; // counter hides after this idle time
+static const UINT kCounterMs = 100; // page index and layers panel hide after this idle time
 static const DWORD kTurnTimeoutMs = 1000; // longest wait for Opus to load the next file
 static const size_t kCacheMB = 512; // memory for extracted pages
 static const size_t kMaxFileBytes = 256u * 1024 * 1024; // largest single image file
+static const size_t kMaxPsdBytes = 1024u * 1024 * 1024; // largest PSD / PSB file
+static const size_t kPsdCacheBytes = 768u * 1024 * 1024; // memory for decoded PSD layers
 static const size_t kProbeBytes = 64u * 1024; // first read when probing a file
 static const long long kMaxPixels = 100000000LL; // largest decoded image
 static const long long kMaxZoomPixels = 32000000LL; // largest rendered PDF page
@@ -51,6 +54,7 @@ static const wchar_t kClass[] = L"DOpusImageViewer";
 static const wchar_t kZoomClass[] = L"DOpusImageViewerZoom";
 static const UINT kStep = WM_APP + 1; // lParam = signed page step
 static const UINT kPrefetch = WM_APP + 2;
+static const UINT kLayersReady = WM_APP + 3; // a PSD has been composited again
 static const UINT_PTR kCounterTimer = 1;
 static const UINT_PTR kAnimTimer = 2;
 
@@ -73,10 +77,16 @@ static bool IsPdf(const wchar_t* path)
     return lstrcmpiW(PathFindExtensionW(path), L".pdf") == 0;
 }
 
-// Files that hold numbered pages.
+static bool IsPsd(const wchar_t* path)
+{
+    const wchar_t* ext = PathFindExtensionW(path);
+    return lstrcmpiW(ext, L".psd") == 0 || lstrcmpiW(ext, L".psb") == 0;
+}
+
+// Files with pages or layers. They are opened afresh each time and not preloaded.
 static bool IsDocument(const wchar_t* path)
 {
-    return IsZip(path) || IsPdf(path);
+    return IsZip(path) || IsPdf(path) || IsPsd(path);
 }
 
 // Formats the plugin can decode, both as standalone files and as ZIP entries.
@@ -718,6 +728,509 @@ static void Shrink(Picture& pic, SIZE box, const volatile bool& stop)
     if (!Resample(pic.full, size, pic.fit, stop)) pic.fit = Image();
 }
 
+// ================================================================ PSD (psd_sdk.dll)
+
+// These must match psd_info and psd_layer_info in the DLL.
+struct PsdInfo {
+    uint32_t width, height, channels, bits;
+    uint32_t colorMode, version, layerCount, alphaCount;
+    uint8_t hasIcc, hasXmp, hasThumbnail, hasMerged, hasTransparency, reserved[3];
+};
+struct PsdLayerInfo {
+    uint32_t index;
+    int32_t parent;
+    uint32_t depth, type; // 1 open folder, 2 closed folder, 3 section divider
+    int32_t left, top, right, bottom;
+    uint8_t opacity, fill, visible, clipping;
+    uint32_t blend;
+    uint8_t hasUserMask, hasVectorMask;
+    int32_t userLeft, userTop, userRight, userBottom;
+    uint8_t userColor, userDensity;
+    double userFeather;
+    int32_t vectorLeft, vectorTop, vectorRight, vectorBottom;
+    uint8_t vectorColor, vectorDensity;
+    double vectorFeather;
+    uint32_t channelCount;
+    uint8_t passThrough, reserved[3];
+    uint32_t id;
+    int32_t smartObject;
+};
+static_assert(sizeof(PsdInfo) == 40, "psd_info ABI");
+static_assert(sizeof(PsdLayerInfo) == 120, "psd_layer_info ABI");
+
+typedef int (__stdcall* PsdCompositeFn)(const void*, uint8_t*, size_t, size_t,
+                                        uint8_t*, size_t, uint32_t*, uint32_t*);
+typedef int (__stdcall* PsdLayerFn)(const void*, uint32_t, uint8_t*, size_t, size_t,
+                                    uint8_t*, size_t, uint32_t*, uint32_t*);
+
+struct PsdApi {
+    void* (__stdcall* open)(const uint8_t*, size_t);
+    void (__stdcall* close)(void*);
+    int (__stdcall* info)(const void*, PsdInfo*);
+    int (__stdcall* layerInfo)(const void*, uint32_t, PsdLayerInfo*);
+    int (__stdcall* layerName)(const void*, uint32_t, char*, size_t, size_t*);
+    int (__stdcall* compositeWork)(const void*, size_t*);
+    int (__stdcall* layerWork)(const void*, uint32_t, size_t*);
+    PsdCompositeFn composite;
+    PsdLayerFn layer, userMask, vectorMask;
+    bool ok = false;
+
+    PsdApi()
+    {
+        HMODULE dll = LoadAnyLocal({ L"psd_sdk.dll" }, "psd_open");
+        Bind(dll, open, "psd_open");
+        Bind(dll, close, "psd_close");
+        Bind(dll, info, "psd_get_info");
+        Bind(dll, layerInfo, "psd_get_layer_info");
+        Bind(dll, layerName, "psd_get_layer_name");
+        Bind(dll, compositeWork, "psd_get_composite_workbuf_len");
+        Bind(dll, layerWork, "psd_get_layer_workbuf_len");
+        Bind(dll, composite, "psd_decode_composite_into");
+        Bind(dll, layer, "psd_decode_layer_into");
+        Bind(dll, userMask, "psd_decode_layer_user_mask_into");
+        Bind(dll, vectorMask, "psd_decode_layer_vector_mask_into");
+        ok = open && close && info && layerInfo && layerName && compositeWork &&
+             layerWork && composite && layer && userMask && vectorMask;
+    }
+};
+
+static const PsdApi& GetPsd()
+{
+    static PsdApi api;
+    return api;
+}
+
+static constexpr uint32_t Tag(const char (&s)[5])
+{
+    return ((uint32_t)(uint8_t)s[0] << 24) | ((uint32_t)(uint8_t)s[1] << 16) |
+           ((uint32_t)(uint8_t)s[2] << 8) | (uint32_t)(uint8_t)s[3];
+}
+
+// Photoshop's separable blend modes: b is the backdrop, s the layer, both 0..255.
+// Modes not listed here are drawn as Normal.
+static int BlendChannel(uint32_t mode, int b, int s)
+{
+    auto multiply = [](int x, int y) { return (int)Div255(x * y); };
+    auto screen = [&](int x, int y) { return x + y - multiply(x, y); };
+    auto hard = [](int x, int y) {
+        return y <= 127 ? (int)Div255(2 * y * x)
+                        : 255 - (int)Div255(2 * (255 - y) * (255 - x));
+    };
+    auto dodge = [](int x, int y) {
+        return x == 0 ? 0 : y >= 255 ? 255 : std::min(255, x * 255 / (255 - y));
+    };
+    auto burn = [](int x, int y) {
+        return x == 255 ? 255 : y <= 0 ? 0 : 255 - std::min(255, (255 - x) * 255 / y);
+    };
+
+    switch (mode) {
+    case Tag("mul "): return multiply(b, s);
+    case Tag("scrn"): return screen(b, s);
+    case Tag("over"): return hard(s, b);
+    case Tag("hLit"): return hard(b, s);
+    case Tag("dark"): return std::min(b, s);
+    case Tag("lite"): return std::max(b, s);
+    case Tag("div "): return dodge(b, s);
+    case Tag("idiv"): return burn(b, s);
+    case Tag("lbrn"): return std::max(0, b + s - 255);
+    case Tag("lddg"): return std::min(255, b + s);
+    case Tag("vLit"): return s < 128 ? burn(b, 2 * s) : dodge(b, 2 * (s - 128));
+    case Tag("lLit"): return std::clamp(b + 2 * s - 255, 0, 255);
+    case Tag("pLit"): return s < 128 ? std::min(b, 2 * s) : std::max(b, 2 * s - 255);
+    case Tag("hMix"): return b + s >= 255 ? 255 : 0;
+    case Tag("diff"): return b > s ? b - s : s - b;
+    case Tag("smud"): return std::max(0, b + s - 2 * multiply(b, s));
+    case Tag("fsub"): return std::max(0, b - s);
+    case Tag("fdiv"): return s == 0 ? 255 : std::min(255, b * 255 / s);
+    case Tag("sLit"): {
+        const double x = b / 255.0, y = s / 255.0;
+        const double d = x <= 0.25 ? ((16 * x - 12) * x + 4) * x : sqrt(x);
+        const double r = y <= 0.5 ? x - (1 - 2 * y) * x * (1 - x)
+                                  : x + (2 * y - 1) * (d - x);
+        return std::clamp((int)(r * 255 + 0.5), 0, 255);
+    }
+    default: return s;
+    }
+}
+
+// Composites premultiplied src onto premultiplied dst at (left, top).
+// 'atop' is used for clipping layers: the destination keeps its own transparency.
+static void BlendOnto(Image& dst, const Image& src, int left, int top, uint32_t mode,
+                      unsigned opacity, bool atop)
+{
+    const int x0 = std::max(0, left), y0 = std::max(0, top);
+    const int x1 = std::min(dst.width, left + src.width);
+    const int y1 = std::min(dst.height, top + src.height);
+    const bool normal = mode == Tag("norm") && !atop;
+
+    for (int y = y0; y < y1; ++y) {
+        const BYTE* s = &src.pixels[((size_t)(y - top) * src.width + (x0 - left)) * 4];
+        BYTE* d = &dst.pixels[((size_t)y * dst.width + x0) * 4];
+        for (int x = x0; x < x1; ++x, s += 4, d += 4) {
+            const unsigned as = Div255(s[3] * opacity);
+            if (!as) continue;
+            const unsigned ab = d[3];
+            if (atop && !ab) continue;
+            for (int k = 0; k < 3; ++k) {
+                const unsigned ps = Div255(s[k] * opacity);
+                unsigned value;
+                if (normal) {
+                    value = ps + Div255(d[k] * (255 - as));
+                } else {
+                    const int cs = (int)std::min(255u, ps * 255 / as);
+                    const int cb = ab ? (int)std::min(255u, d[k] * 255u / ab) : 0;
+                    value = Div255(d[k] * (255 - as)) +
+                            Div255(Div255(as * ab) * BlendChannel(mode, cb, cs));
+                    if (!atop) value += Div255(ps * (255 - ab));
+                }
+                d[k] = (BYTE)std::min(255u, value);
+            }
+            if (!atop) d[3] = (BYTE)std::min(255u, as + Div255(ab * (255 - as)));
+        }
+    }
+}
+
+struct PsdMask {
+    RECT rc = {};
+    unsigned outside = 0, density = 255;
+    std::vector<uint8_t> pixels;
+
+    // Coverage at a canvas position.
+    unsigned At(int x, int y) const
+    {
+        unsigned value = outside;
+        if (!pixels.empty() && x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom)
+            value = pixels[(size_t)(y - rc.top) * Width(rc) + (x - rc.left)];
+        return 255 - Div255((255 - value) * density);
+    }
+};
+
+struct PsdLayer {
+    PsdLayerInfo info = {};
+    std::wstring name;
+    bool Group() const { return info.type == 1 || info.type == 2; }
+};
+
+// A decoded layer: premultiplied pixels and their position on the output canvas.
+struct PsdPatch {
+    int x = 0, y = 0;
+    Image image;
+};
+
+// One open PSD or PSB. Used by the session thread only, except for 'layers' and
+// 'children', which never change after loading.
+struct PsdDocument {
+    std::vector<BYTE> data; // borrowed by the handle until closed
+    void* handle = nullptr;
+    int width = 0, height = 0; // canvas size
+    bool merged = false; // the file holds a flattened image
+    std::vector<PsdLayer> layers; // bottom to top
+    std::vector<std::vector<int>> children; // [0] = root, [i + 1] = group i
+    std::vector<std::shared_ptr<PsdPatch>> patches;
+    size_t cached = 0;
+    double scale = 1.0; // canvas to output
+    SIZE out = {};
+
+    PsdDocument() = default;
+    PsdDocument(const PsdDocument&) = delete;
+    PsdDocument& operator=(const PsdDocument&) = delete;
+    ~PsdDocument() { if (handle) GetPsd().close(handle); }
+
+    bool Load(const wchar_t* path, SIZE screen)
+    {
+        const PsdApi& api = GetPsd();
+        const long long total = ReadStart(path, data, kMaxPsdBytes);
+        if (total <= 0 || total > (long long)kMaxPsdBytes) return false;
+        handle = api.open(data.data(), data.size());
+        PsdInfo info = {};
+        if (!handle || !api.info(handle, &info) || !SizeAllowed(info.width, info.height))
+            return false;
+        width = (int)info.width;
+        height = (int)info.height;
+        merged = info.hasMerged != 0;
+
+        scale = std::min(1.0, std::max((double)screen.cx / width,
+                                       (double)screen.cy / height));
+        out = { std::max(1L, (LONG)(width * scale + 0.5)),
+                std::max(1L, (LONG)(height * scale + 0.5)) };
+
+        layers.resize(info.layerCount);
+        children.resize((size_t)info.layerCount + 1);
+        patches.resize(info.layerCount);
+        for (uint32_t i = 0; i < info.layerCount; ++i) {
+            PsdLayer& layer = layers[i];
+            if (!api.layerInfo(handle, i, &layer.info)) return false;
+            layer.name = Name(i);
+            const int parent = layer.info.parent;
+            if (layer.info.type != 3 && parent >= -1 && parent < (int)info.layerCount)
+                children[(size_t)(parent + 1)].push_back((int)i);
+        }
+        return true;
+    }
+
+    std::wstring Name(uint32_t i) const
+    {
+        size_t size = 0;
+        if (!GetPsd().layerName(handle, i, nullptr, 0, &size) || size <= 1) return L"";
+        std::string utf(size, '\0');
+        if (!GetPsd().layerName(handle, i, &utf[0], size, &size)) return L"";
+        const int count = MultiByteToWideChar(CP_UTF8, 0, utf.c_str(), -1, nullptr, 0);
+        if (count <= 1) return L"";
+        std::wstring name((size_t)count, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, utf.c_str(), -1, &name[0], count);
+        name.resize((size_t)count - 1);
+        // Trailing blanks would keep the text away from the right edge of the panel.
+        while (!name.empty() &&
+               (name.back() <= L' ' || name.back() == 0x00A0 || name.back() == 0x3000))
+            name.pop_back();
+        return name;
+    }
+
+    // Visibility as saved in the file.
+    std::vector<char> Defaults() const
+    {
+        std::vector<char> visible;
+        for (const PsdLayer& layer : layers) visible.push_back(layer.info.visible ? 1 : 0);
+        return visible;
+    }
+
+    void AddMask(std::vector<PsdMask>& masks, uint32_t i, PsdLayerFn decode, RECT rc,
+                 unsigned color, unsigned density) const
+    {
+        PsdMask mask;
+        mask.rc = rc;
+        mask.outside = color;
+        mask.density = density;
+        const long long w = (long long)rc.right - rc.left, h = (long long)rc.bottom - rc.top;
+        if (w > 0 && h > 0) {
+            size_t need = 0;
+            if (!SizeAllowed(w, h) || !GetPsd().layerWork(handle, i, &need)) return;
+            std::vector<uint8_t> work(need);
+            mask.pixels.resize((size_t)(w * h));
+            if (!decode(handle, i, mask.pixels.data(), mask.pixels.size(), (size_t)w,
+                        work.data(), work.size(), nullptr, nullptr))
+                return;
+        }
+        masks.push_back(std::move(mask));
+    }
+
+    std::vector<PsdMask> Masks(int i) const
+    {
+        const PsdLayerInfo& n = layers[i].info;
+        std::vector<PsdMask> masks;
+        if (n.hasUserMask)
+            AddMask(masks, i, GetPsd().userMask,
+                    { n.userLeft, n.userTop, n.userRight, n.userBottom },
+                    n.userColor, n.userDensity);
+        if (n.hasVectorMask)
+            AddMask(masks, i, GetPsd().vectorMask,
+                    { n.vectorLeft, n.vectorTop, n.vectorRight, n.vectorBottom },
+                    n.vectorColor, n.vectorDensity);
+        return masks;
+    }
+
+    static unsigned Coverage(const std::vector<PsdMask>& masks, int x, int y)
+    {
+        unsigned value = 255;
+        for (const PsdMask& m : masks) value = Div255(value * m.At(x, y));
+        return value;
+    }
+
+    // Decodes a layer once: cropped to the canvas, masked, and scaled to the output.
+    // Returns null for layers without pixels, such as adjustment layers.
+    std::shared_ptr<PsdPatch> Patch(int i, const volatile bool& stop)
+    {
+        if (patches[i]) return patches[i];
+        const PsdLayerInfo& n = layers[i].info;
+        const long long w = (long long)n.right - n.left, h = (long long)n.bottom - n.top;
+        const RECT canvas = { 0, 0, width, height };
+        const RECT bounds = { n.left, n.top, n.right, n.bottom };
+        RECT crop;
+        if (!SizeAllowed(w, h) || !IntersectRect(&crop, &canvas, &bounds)) return nullptr;
+
+        size_t need = 0;
+        Image whole, cropped;
+        if (!GetPsd().layerWork(handle, i, &need) || !whole.Allocate(w, h)) return nullptr;
+        std::vector<uint8_t> work(need);
+        if (!GetPsd().layer(handle, i, whole.pixels.data(), whole.pixels.size(),
+                            (size_t)w * 4, work.data(), work.size(), nullptr, nullptr))
+            return nullptr;
+
+        const std::vector<PsdMask> masks = Masks(i);
+        if (!cropped.Allocate(Width(crop), Height(crop))) return nullptr;
+        for (int y = crop.top; y < crop.bottom; ++y) {
+            if (stop) return nullptr;
+            const BYTE* s = &whole.pixels[((size_t)(y - n.top) * (size_t)w +
+                                           (size_t)(crop.left - n.left)) * 4];
+            BYTE* d = &cropped.pixels[(size_t)(y - crop.top) * cropped.width * 4];
+            for (int x = crop.left; x < crop.right; ++x, s += 4, d += 4) {
+                unsigned a = s[3];
+                if (!masks.empty()) a = Div255(a * Coverage(masks, x, y));
+                for (int k = 0; k < 3; ++k) d[k] = (BYTE)Div255(s[k] * a);
+                d[3] = (BYTE)a;
+            }
+        }
+
+        auto patch = std::make_shared<PsdPatch>();
+        patch->x = (int)(crop.left * scale + 0.5);
+        patch->y = (int)(crop.top * scale + 0.5);
+        const SIZE size = {
+            std::max(1L, (LONG)((int)(crop.right * scale + 0.5) - patch->x)),
+            std::max(1L, (LONG)((int)(crop.bottom * scale + 0.5) - patch->y)) };
+        if (size.cx == cropped.width && size.cy == cropped.height)
+            patch->image = std::move(cropped);
+        else if (!Resample(cropped, size, patch->image, stop))
+            return nullptr;
+
+        if (cached + patch->image.pixels.size() <= kPsdCacheBytes) {
+            cached += patch->image.pixels.size();
+            patches[i] = patch;
+        }
+        return patch;
+    }
+
+    // Mixes 'changed' into 'canvas' by opacity and masks. Used for pass-through groups
+    // (changed = canvas with the group applied).
+    void Mix(Image& canvas, const Image& changed, unsigned opacity,
+             const std::vector<PsdMask>& masks) const
+    {
+        for (int y = 0; y < canvas.height; ++y) {
+            for (int x = 0; x < canvas.width; ++x) {
+                const size_t at = ((size_t)y * canvas.width + x) * 4;
+                unsigned m = opacity;
+                if (!masks.empty())
+                    m = Div255(m * Coverage(masks, (int)((x + 0.5) / scale),
+                                            (int)((y + 0.5) / scale)));
+                for (int k = 0; k < 4; ++k)
+                    canvas.pixels[at + k] = (BYTE)std::min(255u,
+                        Div255(canvas.pixels[at + k] * (255 - m)) +
+                        Div255(changed.pixels[at + k] * m));
+            }
+        }
+    }
+
+    // Draws one layer or group by itself into a transparent, canvas-sized image.
+    bool Isolate(int i, Image& into, unsigned opacity, const std::vector<char>& visible,
+                 const volatile bool& stop)
+    {
+        if (!into.Allocate(out.cx, out.cy)) return false;
+        if (!layers[i].Group()) {
+            if (auto patch = Patch(i, stop))
+                BlendOnto(into, patch->image, patch->x, patch->y, Tag("norm"),
+                          opacity, false);
+            return !stop;
+        }
+        if (!RenderGroup(i, into, visible, stop)) return false;
+        const std::vector<PsdMask> masks = Masks(i);
+        if (masks.empty()) return true;
+        for (int y = 0; y < into.height; ++y) {
+            for (int x = 0; x < into.width; ++x) {
+                BYTE* p = &into.pixels[((size_t)y * into.width + x) * 4];
+                const unsigned m = Coverage(masks, (int)((x + 0.5) / scale),
+                                            (int)((y + 0.5) / scale));
+                for (int k = 0; k < 4; ++k) p[k] = (BYTE)Div255(p[k] * m);
+            }
+        }
+        return true;
+    }
+
+    bool RenderGroup(int parent, Image& canvas, const std::vector<char>& visible,
+                     const volatile bool& stop)
+    {
+        const std::vector<int>& list = children[(size_t)(parent + 1)];
+        for (size_t j = 0; j < list.size();) {
+            if (stop) return false;
+            // A base layer and the clipping layers that sit on top of it.
+            const int base = list[j];
+            const size_t first = j + 1;
+            size_t end = first;
+            while (end < list.size() && layers[list[end]].info.clipping) ++end;
+            j = end;
+            if (!visible[base]) continue;
+
+            bool clipped = false;
+            for (size_t c = first; c < end; ++c) clipped = clipped || visible[list[c]];
+            const PsdLayer& layer = layers[base];
+            const unsigned fill = layer.Group() ? 255 : layer.info.fill;
+
+            if (!clipped && !layer.Group()) {
+                if (auto patch = Patch(base, stop))
+                    BlendOnto(canvas, patch->image, patch->x, patch->y, layer.info.blend,
+                              Div255(layer.info.opacity * fill), false);
+                continue;
+            }
+            if (!clipped && layer.info.passThrough) {
+                const std::vector<PsdMask> masks = Masks(base);
+                if (layer.info.opacity == 255 && masks.empty()) {
+                    if (!RenderGroup(base, canvas, visible, stop)) return false;
+                } else {
+                    Image changed = canvas;
+                    if (!RenderGroup(base, changed, visible, stop)) return false;
+                    Mix(canvas, changed, layer.info.opacity, masks);
+                }
+                continue;
+            }
+
+            Image isolated;
+            if (!Isolate(base, isolated, fill, visible, stop)) return false;
+            for (size_t c = first; c < end; ++c) {
+                const int i = list[c];
+                if (!visible[i]) continue;
+                const PsdLayerInfo& n = layers[i].info;
+                if (layers[i].Group()) {
+                    Image group;
+                    if (!Isolate(i, group, 255, visible, stop)) return false;
+                    BlendOnto(isolated, group, 0, 0, n.blend, n.opacity, true);
+                } else if (auto patch = Patch(i, stop)) {
+                    BlendOnto(isolated, patch->image, patch->x, patch->y, n.blend,
+                              Div255(n.opacity * n.fill), true);
+                }
+            }
+            const uint32_t mode =
+                layer.info.blend == Tag("pass") ? Tag("norm") : layer.info.blend;
+            BlendOnto(canvas, isolated, 0, 0, mode, layer.info.opacity, false);
+        }
+        return !stop;
+    }
+
+    // With the saved visibility, the file's own flattened image is used, which is
+    // exactly what Photoshop showed. Otherwise the layers are composited here.
+    bool Render(const std::vector<char>& visible, Image& img, const volatile bool& stop)
+    {
+        const PsdApi& api = GetPsd();
+        size_t need = 0;
+        if (merged && visible == Defaults() && api.compositeWork(handle, &need)) {
+            Image whole;
+            if (!whole.Allocate(width, height)) return false;
+            std::vector<uint8_t> work(need);
+            if (api.composite(handle, whole.pixels.data(), whole.pixels.size(),
+                              (size_t)width * 4, work.data(), work.size(),
+                              nullptr, nullptr)) {
+                // Already matted on white.
+                for (size_t i = 3; i < whole.pixels.size(); i += 4) whole.pixels[i] = 255;
+                if (out.cx == width && out.cy == height) {
+                    img = std::move(whole);
+                    return true;
+                }
+                return Resample(whole, out, img, stop);
+            }
+        }
+        if (layers.empty()) return false;
+
+        Image canvas;
+        if (!canvas.Allocate(out.cx, out.cy) || !RenderGroup(-1, canvas, visible, stop))
+            return false;
+        for (size_t i = 0; i < canvas.pixels.size(); i += 4) { // put on white
+            BYTE* p = &canvas.pixels[i];
+            const unsigned white = 255 - p[3];
+            for (int k = 0; k < 3; ++k) p[k] = (BYTE)std::min(255u, p[k] + white);
+            p[3] = 255;
+        }
+        img = std::move(canvas);
+        return true;
+    }
+};
+
 // ================================================================ Decoding
 
 // Decodes at 1/2, 1/4 or 1/8 size if that still covers the screen, so the same
@@ -1164,6 +1677,10 @@ static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
 
 static uint32_t Le24(const BYTE* p) { return p[0] | (p[1] << 8) | (p[2] << 16); }
 static uint32_t Le32(const BYTE* p) { return Le24(p) | ((uint32_t)p[3] << 24); }
+static uint32_t Be32(const BYTE* p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | (p[2] << 8) | p[3];
+}
 
 // Reads the image size from encoded data, which may be only the start of a file.
 // GIF and WebP headers are read here because the wuffs info calls need whole files.
@@ -1181,6 +1698,10 @@ static bool ProbeData(const std::vector<BYTE>& data, SIZE& size)
     } else if (memcmp(d, "GIF8", 4) == 0) {
         w = d[6] | (d[7] << 8);
         h = d[8] | (d[9] << 8);
+        ok = true;
+    } else if (data.size() >= 26 && memcmp(d, "8BPS", 4) == 0) {
+        h = Be32(d + 14);
+        w = Be32(d + 18);
         ok = true;
     } else if (data.size() >= 30 && memcmp(d, "RIFF", 4) == 0 &&
                memcmp(d + 8, "WEBP", 4) == 0) {
@@ -1243,10 +1764,14 @@ struct Slot {
     bool busy = false, failed = false;
 };
 
-// One open file: a ZIP archive, a PDF or a standalone image.
+// One open file: a ZIP archive, a PDF, a PSD or a standalone image.
 struct Session {
     Archive archive; // used for ZIP files only
     std::shared_ptr<PdfDocument> pdf; // used for PDF files only
+    std::shared_ptr<PsdDocument> psd; // used for PSD files only
+    std::vector<char> wanted; // PSD layer visibility asked for
+    uint32_t serial = 0; // counts visibility changes
+    HWND notify = nullptr; // told when a PSD has been composited again
     std::wstring path, single; // full path and file name
     Stamp stamp;
     std::vector<Slot> slots;
@@ -1306,6 +1831,24 @@ struct Session {
         LeaveCriticalSection(&cs);
     }
 
+    void SetVisibility(HWND window, const std::vector<char>& visible)
+    {
+        EnterCriticalSection(&cs);
+        wanted = visible;
+        notify = window;
+        ++serial;
+        LeaveCriticalSection(&cs);
+        WakeAllConditionVariable(&cv);
+    }
+
+    std::shared_ptr<Picture> Latest()
+    {
+        EnterCriticalSection(&cs);
+        std::shared_ptr<Picture> result = slots[want].picture;
+        LeaveCriticalSection(&cs);
+        return result;
+    }
+
     // Window: one page behind and two ahead, in the browsing direction.
     bool Near(size_t p) const
     {
@@ -1362,6 +1905,9 @@ struct Session {
         if (IsPdf(file)) {
             pdf = std::make_shared<PdfDocument>();
             if (!pdf->Open(file)) return false;
+        } else if (IsPsd(file)) {
+            if (!GetPsd().ok) return false;
+            psd = std::make_shared<PsdDocument>();
         } else if (zip ? !archive.Open(file) : !IsSupportedImage(file)) {
             return false;
         }
@@ -1373,6 +1919,7 @@ struct Session {
 
         // PDFium renders one page at a time, so a single thread is enough.
         if (pdf) return Start(RenderThread);
+        if (psd) return Start(PsdThread);
 
         int decoders = 1;
         if (zip) {
@@ -1411,6 +1958,7 @@ struct Session {
     void ExtractLoop();
     void DecodeLoop();
     void RenderLoop();
+    void PsdLoop();
 
     static DWORD WINAPI ExtractThread(void* p)
     {
@@ -1425,6 +1973,11 @@ struct Session {
     static DWORD WINAPI RenderThread(void* p)
     {
         static_cast<Session*>(p)->RenderLoop();
+        return 0;
+    }
+    static DWORD WINAPI PsdThread(void* p)
+    {
+        static_cast<Session*>(p)->PsdLoop();
         return 0;
     }
 };
@@ -1591,6 +2144,57 @@ void Session::RenderLoop()
     LeaveCriticalSection(&cs);
 }
 
+// Loads the PSD, then composites it again whenever layer visibility changes.
+void Session::PsdLoop()
+{
+    bool loaded = false, first = true;
+    std::vector<char> visible;
+    try {
+        loaded = psd->Load(path.c_str(), screen);
+        if (loaded) visible = psd->Defaults();
+    } catch (...) {
+        loaded = false;
+    }
+
+    uint32_t done = 0;
+    EnterCriticalSection(&cs);
+    while (!stop) {
+        if (!first && serial == done) {
+            SleepConditionVariableCS(&cv, &cs, INFINITE);
+            continue;
+        }
+        const uint32_t current = serial;
+        const SIZE view = box;
+        const HWND target = notify;
+        if (!first) {
+            try { visible = wanted; } catch (...) {} // copied while locked
+        }
+        LeaveCriticalSection(&cs);
+
+        std::shared_ptr<Picture> picture;
+        try {
+            picture = std::make_shared<Picture>();
+            if (loaded && psd->Render(visible, picture->full, stop)) {
+                picture->source = { psd->width, psd->height };
+                Shrink(*picture, view, stop);
+            } else {
+                picture.reset();
+            }
+        } catch (...) {
+            picture.reset();
+        }
+
+        EnterCriticalSection(&cs);
+        if (picture) slots[0].picture = picture;
+        else if (first) slots[0].failed = true;
+        done = current;
+        first = false;
+        WakeAllConditionVariable(&cv);
+        if (picture && target) PostMessageW(target, kLayersReady, 0, 0);
+    }
+    LeaveCriticalSection(&cs);
+}
+
 // ================================================================ Viewer
 
 // The image files of one folder, in name order.
@@ -1598,6 +2202,15 @@ struct Listing {
     std::wstring folder;
     ULONGLONG time = 0;
     std::vector<std::wstring> names;
+};
+
+// One line of the layers panel.
+struct PanelRow {
+    int layer; // -1 for the header
+    int depth;
+    bool group, open;
+    bool shown; // the layer's own setting
+    bool locked; // inside a hidden group, so it cannot be toggled
 };
 
 struct Viewer {
@@ -1612,7 +2225,8 @@ struct Viewer {
     bool pending = false; // a step is posted but not yet handled
     std::wstring message;
     int wheel = 0;
-    bool counter = false;
+    bool counter = false; // the page index is up
+    bool layers = false; // the layers panel is up (mouse only)
     POINT last = {};
     HHOOK keys = nullptr; // keyboard interception
 
@@ -1624,6 +2238,17 @@ struct Viewer {
     bool zooming = false; // true while the button is held
     HWND zoom = nullptr; // fullscreen overlay, only while zooming
     int panX = 0, panY = 0; // zoomed image offset on the screen (never > 0)
+
+    // Layers panel
+    std::vector<char> visible, collapsed; // per PSD layer
+    std::vector<PanelRow> rows; // as last painted
+    bool panelOpen = true;
+    RECT panel = {}; // empty while the panel is hidden
+    int scroll = 0, rowHeight = 0, iconWidth = 0;
+    int leading = 0; // blank space the font leaves above its text
+    bool pressing = false, dragged = false; // left button went down on the panel
+    POINT press = {};
+    int pressScroll = 0;
 };
 
 // The pixels for zooming. Requires v->shown.
@@ -1762,6 +2387,16 @@ static LONG VisibleBottom(HWND hwnd, const RECT& client)
     return bottom > client.top ? bottom : client.bottom;
 }
 
+// The system message font, shared by the page counter and the layers panel.
+static HFONT CreateUiFont()
+{
+    NONCLIENTMETRICSW metrics = {};
+    metrics.cbSize = sizeof(metrics);
+    if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0))
+        return nullptr;
+    return CreateFontIndirectW(&metrics.lfMessageFont);
+}
+
 // Shows error messages for any file, and the page number for ZIP and PDF files.
 static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
 {
@@ -1771,11 +2406,7 @@ static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
                std::to_wstring(v->session->slots.size());
     if (text.empty()) return;
 
-    NONCLIENTMETRICSW metrics = {};
-    metrics.cbSize = sizeof(metrics);
-    HFONT font = nullptr;
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0))
-        font = CreateFontIndirectW(&metrics.lfMessageFont);
+    HFONT font = CreateUiFont();
     HGDIOBJ old = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
 
     // Padding follows the active font, so it scales with DPI and system text size.
@@ -1810,6 +2441,116 @@ static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
     if (font) DeleteObject(font);
 }
 
+// ================================================================ Layers panel
+
+// Lists the layers of a group, topmost first.
+static void AddRows(Viewer* v, const PsdDocument& psd, int parent, int depth, bool locked)
+{
+    const std::vector<int>& list = psd.children[(size_t)(parent + 1)];
+    for (auto it = list.rbegin(); it != list.rend(); ++it) {
+        const int i = *it;
+        const bool group = psd.layers[i].Group();
+        const bool open = group && !v->collapsed[i];
+        const bool visible = v->visible[i] != 0;
+        v->rows.push_back({ i, depth, group, open, visible, locked });
+        if (open) AddRows(v, psd, i, depth + 1, locked || !visible);
+    }
+}
+
+// Flush with the top right corner, exactly as large as its rows, and growing to
+// the left to fit the longest name. Shown by the mouse only.
+static void DrawPanel(HWND hwnd, HDC dc, const RECT& client, Viewer* v)
+{
+    v->rows.clear();
+    SetRectEmpty(&v->panel);
+    if (!v->layers || !v->shown || !v->session || !v->session->psd || v->visible.empty())
+        return;
+    const PsdDocument& psd = *v->session->psd;
+    v->rows.push_back({ -1, 0, true, v->panelOpen, true, false });
+    if (v->panelOpen) AddRows(v, psd, -1, 0, false);
+
+    const int saved = SaveDC(dc);
+    HFONT font = CreateUiFont();
+    SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+    TEXTMETRICW tm = {};
+    GetTextMetricsW(dc, &tm);
+    v->rowHeight = std::max(1L, tm.tmHeight);
+    v->leading = std::max(0L, tm.tmInternalLeading);
+    v->iconWidth = tm.tmHeight;
+
+    auto label = [&](const PanelRow& row) -> const wchar_t* {
+        if (row.layer < 0) return L"Layers";
+        const std::wstring& name = psd.layers[row.layer].name;
+        return name.empty() ? L"(unnamed)" : name.c_str(); // no blank rows
+    };
+    int width = 0;
+    for (const PanelRow& row : v->rows) {
+        SIZE text = {};
+        const wchar_t* s = label(row);
+        GetTextExtentPoint32W(dc, s, lstrlenW(s), &text);
+        width = std::max(width, (row.depth + 1) * v->iconWidth + (int)text.cx);
+    }
+    width = std::min(width, Width(client));
+
+    // The first row is raised by the font's blank top margin.
+    const int content = (int)v->rows.size() * v->rowHeight - v->leading;
+    const int height = std::min(content, (int)VisibleBottom(hwnd, client));
+    v->scroll = std::clamp(v->scroll, 0, std::max(0, content - height));
+    v->panel = { client.right - width, client.top, client.right, client.top + height };
+
+    ShadeRect(dc, v->panel);
+    IntersectClipRect(dc, v->panel.left, v->panel.top, v->panel.right, v->panel.bottom);
+    SetBkMode(dc, TRANSPARENT);
+    const UINT format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+    for (size_t n = 0; n < v->rows.size(); ++n) {
+        const PanelRow& row = v->rows[n];
+        const int top = v->panel.top + (int)n * v->rowHeight - v->leading - v->scroll;
+        if (top + v->rowHeight <= v->panel.top || top >= v->panel.bottom) continue;
+        const int left = v->panel.left + row.depth * v->iconWidth;
+        SetTextColor(dc, row.shown ? RGB(255, 255, 255) : RGB(135, 135, 135));
+        if (row.group) {
+            RECT icon = { left, top, left + v->iconWidth, top + v->rowHeight };
+            DrawTextW(dc, row.open ? L"-" : L"+", -1, &icon, format | DT_CENTER);
+        }
+        RECT text = { left + v->iconWidth, top, v->panel.right, top + v->rowHeight };
+        DrawTextW(dc, label(row), -1, &text, format | DT_END_ELLIPSIS);
+    }
+
+    RestoreDC(dc, saved);
+    if (font) DeleteObject(font);
+}
+
+// True while the panel is being dragged or the cursor rests inside it.
+static bool PanelInUse(HWND hwnd, const Viewer* v)
+{
+    if (v->pressing) return true;
+    POINT p;
+    if (v->zooming || !GetCursorPos(&p) || WindowFromPoint(p) != hwnd) return false;
+    ScreenToClient(hwnd, &p);
+    return PtInRect(&v->panel, p) != FALSE;
+}
+
+// A click on the panel: + and - expand or collapse, a name shows or hides its layer.
+static void ClickPanel(HWND hwnd, Viewer* v, POINT p)
+{
+    if (!v->session || !v->session->psd || v->rowHeight <= 0) return;
+    const int index = (p.y - v->panel.top + v->scroll + v->leading) / v->rowHeight;
+    if (index < 0 || index >= (int)v->rows.size()) return;
+    const PanelRow row = v->rows[index];
+
+    if (row.layer < 0) {
+        v->panelOpen = !v->panelOpen;
+        v->scroll = 0;
+    } else if (row.group && p.x < v->panel.left + (row.depth + 1) * v->iconWidth) {
+        v->collapsed[row.layer] = !v->collapsed[row.layer];
+    } else if (!row.locked) {
+        v->visible[row.layer] = !v->visible[row.layer];
+        v->session->SetVisibility(hwnd, v->visible);
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
+}
+
 static void Paint(HWND hwnd, Viewer* v)
 {
     PAINTSTRUCT ps;
@@ -1829,6 +2570,7 @@ static void Paint(HWND hwnd, Viewer* v)
                              : !pic.fit.pixels.empty() ? pic.fit : pic.full;
             Draw(dc, img, v->view, pic.Animated());
         }
+        DrawPanel(hwnd, dc, rc, v);
         RECT area = rc;
         area.bottom = VisibleBottom(hwnd, rc);
         DrawCounter(dc, area, v);
@@ -2053,7 +2795,7 @@ static bool StaleKey(WPARAM key, LPARAM flags, DWORD time)
 
 // ================================================================ Pages
 
-// Shows the counter, or keeps it up. Repaints only when it was hidden.
+// Shows the page index, or keeps it up. Repaints only when it was hidden.
 static void ShowCounter(HWND hwnd, Viewer* v)
 {
     SetTimer(hwnd, kCounterTimer, kCounterMs, nullptr);
@@ -2061,6 +2803,16 @@ static void ShowCounter(HWND hwnd, Viewer* v)
         v->counter = true;
         InvalidateRect(hwnd, nullptr, FALSE);
     }
+}
+
+// For mouse input: shows the layers panel as well as the page index.
+static void ShowPanel(HWND hwnd, Viewer* v)
+{
+    if (!v->layers) {
+        v->layers = true;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    ShowCounter(hwnd, v);
 }
 
 // Tells Opus the image size changed, so it can resize the viewer window.
@@ -2114,6 +2866,7 @@ static void ShowPage(HWND hwnd, Viewer* v, long long page)
     v->message = L"Cannot display " + v->session->Name(v->page);
     if (v->session->pdf) v->message += L" (page " + std::to_wstring(v->page + 1) + L")";
     EndZoom(hwnd, v);
+    InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
 }
 
@@ -2124,13 +2877,27 @@ static void StepPage(HWND hwnd, Viewer* v, long long step)
     if (!v->session || step == 0 || v->pending) return;
     v->dir = step < 0 ? -1 : 1;
     v->pending = PostMessageW(hwnd, kStep, 0, (LPARAM)step) != FALSE;
-    ShowCounter(hwnd, v);
+}
+
+// Scrolls the layers panel if the cursor is over it.
+static bool ScrollPanel(HWND hwnd, Viewer* v, WPARAM wp)
+{
+    if (v->zooming || IsRectEmpty(&v->panel)) return false;
+    POINT p;
+    GetCursorPos(&p);
+    ScreenToClient(hwnd, &p);
+    if (!PtInRect(&v->panel, p)) return false;
+    v->scroll -= GET_WHEEL_DELTA_WPARAM(wp) * v->rowHeight * 3 / WHEEL_DELTA;
+    InvalidateRect(hwnd, nullptr, FALSE); // painting clamps the offset
+    return true;
 }
 
 // Returns false only when nothing is open, so Opus can handle the wheel.
 // One event moves at most one page, so every page is displayed.
 static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
 {
+    if (v->session) ShowPanel(hwnd, v);
+    if (ScrollPanel(hwnd, v, wp)) return true;
     const int delta = GET_WHEEL_DELTA_WPARAM(wp);
     if (Turning(delta > 0 ? -1 : 1) || OlderThanImage((DWORD)GetMessageTime())) {
         v->wheel = 0; // swallow it
@@ -2203,7 +2970,6 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
         Viewer* v = viewer
             ? reinterpret_cast<Viewer*>(GetWindowLongPtrW(viewer, GWLP_USERDATA)) : nullptr;
         if (v) {
-            ShowCounter(viewer, v);
             if (m->wParam != VK_SPACE &&
                 HandleKey(viewer, v, m->wParam, m->lParam, m->time))
                 m->message = WM_NULL; // consumed
@@ -2322,11 +3088,25 @@ static void Prefetch(HWND hwnd, Viewer* v)
     for (size_t i = 1; i < wanted.size(); ++i) Acquire(hwnd, v, wanted[i].c_str());
 }
 
+// Forgets everything about the layers of the previous file.
+static void ResetPanel(HWND hwnd, Viewer* v)
+{
+    const bool captured = v->pressing;
+    v->pressing = v->dragged = false;
+    if (captured && GetCapture() == hwnd) ReleaseCapture();
+    v->visible.clear();
+    v->collapsed.clear();
+    v->rows.clear();
+    SetRectEmpty(&v->panel);
+    v->scroll = 0;
+}
+
 // Detaches the current file. A standalone image stays cached.
 static void Unload(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
     EndZoom(hwnd, v);
+    ResetPanel(hwnd, v);
     if (v->session) {
         if (IsDocument(v->session->path.c_str())) Retire(v, v->session);
         v->session.reset();
@@ -2344,12 +3124,15 @@ static void Clear(HWND hwnd, Viewer* v)
     Unload(hwnd, v);
     v->shown.reset();
     SetRectEmpty(&v->view);
-    v->counter = false;
+    v->counter = v->layers = false;
 }
 
 // Returns once the image is on screen.
 static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
 {
+    // True if this file was reached by going past the previous or next end.
+    const bool turned = Turning(-1) || Turning(1);
+
     // On every way out: the requested file has arrived, and older input is stale.
     struct Finished {
         ~Finished()
@@ -2378,7 +3161,14 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
             Clear(hwnd, v);
             return FALSE;
         }
+        if (v->session->psd) { // the layer list is complete once a picture exists
+            v->visible = v->session->psd->Defaults();
+            for (const PsdLayer& layer : v->session->psd->layers)
+                v->collapsed.push_back(layer.info.type == 2);
+        }
+        if (turned) v->counter = true; // painted together with the first page
         Display(hwnd, v, picture);
+        if (turned) ShowCounter(hwnd, v);
     } catch (...) {
         Clear(hwnd, v);
         return FALSE;
@@ -2426,7 +3216,9 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                          reinterpret_cast<LPARAM>(&nmh));
             return 0;
         }
+        ShowCounter(hwnd, v); // first, so the new page is painted with its index
         try { ShowPage(hwnd, v, (long long)v->page + step); } catch (...) {}
+        ShowCounter(hwnd, v); // the 100 ms starts once the page is on screen
         MarkReady();
         return 0;
     }
@@ -2435,6 +3227,18 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         try { Prefetch(hwnd, v); } catch (...) {}
         Reap(v);
         return 0;
+
+    case kLayersReady: {
+        if (!v->session || !v->session->psd) return 0;
+        std::shared_ptr<Picture> picture = v->session->Latest();
+        if (picture && picture != v->shown) {
+            v->shown = picture;
+            LockView(hwnd, v);
+            UpdateZoom(v, true);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
 
     case DVPLUGINMSG_GETIMAGEINFOW: {
         VIEWERPLUGINFILEINFOW* info = reinterpret_cast<VIEWERPLUGINFILEINFOW*>(lp);
@@ -2465,7 +3269,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case DVPLUGINMSG_TRANSLATEACCEL: {
         MSG* m = reinterpret_cast<MSG*>(lp);
         if (!m || m->message != WM_KEYDOWN) return FALSE;
-        ShowCounter(hwnd, v);
         return HandleKey(hwnd, v, m->wParam, m->lParam, m->time);
     }
 
@@ -2486,28 +3289,60 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (HandleWheel(hwnd, v, wp)) return 0;
         break;
 
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
         SetFocus(hwnd);
         GetCursorPos(&v->last);
-        BeginZoom(hwnd, v);
+        const POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (PtInRect(&v->panel, p)) { // a click or the start of a drag
+            v->pressing = true;
+            v->dragged = false;
+            v->press = p;
+            v->pressScroll = v->scroll;
+            SetCapture(hwnd);
+        } else {
+            BeginZoom(hwnd, v);
+        }
         return 0;
+    }
 
     case WM_LBUTTONUP:
+        if (v->pressing) {
+            const bool click = !v->dragged;
+            v->pressing = false; // before ReleaseCapture, which sends a message
+            ReleaseCapture();
+            if (click) ClickPanel(hwnd, v, v->press);
+            return 0;
+        }
         EndZoom(hwnd, v);
         UpdateWindow(hwnd);
         return 0;
 
     case WM_CAPTURECHANGED:
+        v->pressing = false;
         if (v->zooming) EndZoom(hwnd, v);
         return 0;
 
     case WM_MOUSEMOVE: {
+        if (v->pressing) {
+            const int moved = GET_Y_LPARAM(lp) - v->press.y;
+            if (abs(moved) > GetSystemMetrics(SM_CYDRAG)) v->dragged = true;
+            if (v->dragged) {
+                v->scroll = v->pressScroll - moved;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                UpdateWindow(hwnd);
+            }
+            return 0;
+        }
         POINT now;
         GetCursorPos(&now);
         if (now.x == v->last.x && now.y == v->last.y) return 0;
         v->last = now;
-        if (v->zooming) UpdateZoom(v);
-        else ShowCounter(hwnd, v);
+        if (v->zooming) {
+            UpdateZoom(v);
+        } else {
+            ShowPanel(hwnd, v);
+            UpdateWindow(hwnd); // the panel must exist before the next click
+        }
         return 0;
     }
 
@@ -2515,14 +3350,15 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return DLGC_WANTARROWS;
 
     case WM_KEYDOWN:
-        ShowCounter(hwnd, v);
         if (HandleKey(hwnd, v, wp, lp, (DWORD)GetMessageTime())) return 0;
         break;
 
     case WM_TIMER:
         if (wp == kCounterTimer) {
+            // While the panel is in use, the timer runs on and checks again.
+            if (PanelInUse(hwnd, v)) return 0;
             KillTimer(hwnd, kCounterTimer);
-            v->counter = false;
+            v->counter = v->layers = false;
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wp == kAnimTimer) {
             NextFrame(hwnd, v);
@@ -2578,7 +3414,7 @@ PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
     info->dwVersionHigh = MAKELONG(0, 1);
     info->dwVersionLow = 0;
     Copy(info->lpszHandleExts, info->cchHandleExtsMax,
-         L".zip;.pdf;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl;.gif");
+         L".zip;.pdf;.psd;.psb;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl;.gif");
     Copy(info->lpszName, info->cchNameMax, L"Viewer");
     info->uiMajorFileType = DVPMajorType_Image;
     info->idPlugin = kPluginGuid;
@@ -2600,6 +3436,12 @@ PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND hwnd, LPWSTR name, LPVIEWERPLUGINFILEI
             if (!pdf.Open(name)) return FALSE;
             RECT m = Monitor(hwnd).rcMonitor;
             size = pdf.PageSize(0, { Width(m), Height(m) }, false);
+        } else if (IsPsd(name)) {
+            std::vector<BYTE> header;
+            const long long total = ReadStart(name, header, 64);
+            if (!GetPsd().ok || total <= 0 || total > (long long)kMaxPsdBytes ||
+                !ProbeData(header, size))
+                return FALSE;
         } else if (!IsSupportedImage(name) || !ProbeFile(name, size)) {
             return FALSE; // Opus can still try its own viewer
         }
