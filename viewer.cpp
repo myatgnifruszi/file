@@ -14,6 +14,7 @@
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 #include <algorithm>
@@ -41,6 +42,7 @@ static const size_t kCacheMB = 512; // memory for extracted pages
 static const size_t kMaxFileBytes = 256u * 1024 * 1024; // largest single image file
 static const size_t kProbeBytes = 64u * 1024; // first read when probing a file
 static const long long kMaxPixels = 100000000LL; // largest decoded image
+static const long long kMaxZoomPixels = 32000000LL; // largest rendered PDF page
 static const size_t kKeepFiles = 6; // standalone images kept ready per viewer
 static const int kBackColor = COLOR_BTNFACE; // fills any space around an image
 
@@ -64,6 +66,17 @@ static int Height(const RECT& r) { return r.bottom - r.top; }
 static bool IsZip(const wchar_t* path)
 {
     return lstrcmpiW(PathFindExtensionW(path), L".zip") == 0;
+}
+
+static bool IsPdf(const wchar_t* path)
+{
+    return lstrcmpiW(PathFindExtensionW(path), L".pdf") == 0;
+}
+
+// Files that hold numbered pages.
+static bool IsDocument(const wchar_t* path)
+{
+    return IsZip(path) || IsPdf(path);
 }
 
 // Formats the plugin can decode, both as standalone files and as ZIP entries.
@@ -295,6 +308,196 @@ static void FlattenAlpha(Image& img)
     }
 }
 
+// ================================================================ PDF (pdfium.dll)
+
+// These must match the structures in PDFium's public headers.
+struct PdfFileAccess {
+    unsigned long length;
+    int (*getBlock)(void*, unsigned long, unsigned char*, unsigned long);
+    void* param;
+};
+struct PdfSizeF {
+    float width, height;
+};
+// FPDF_FORMFILLINFO: a version number followed by optional callbacks, all left empty.
+// Deliberately larger than the real structure.
+struct PdfFormInfo {
+    int version;
+    void* callbacks[64];
+};
+
+struct Pdfium {
+    void (__stdcall* init)();
+    void* (__stdcall* load)(PdfFileAccess*, const char*);
+    void (__stdcall* close)(void*);
+    int (__stdcall* pageCount)(void*);
+    int (__stdcall* pageSize)(void*, int, PdfSizeF*);
+    void* (__stdcall* loadPage)(void*, int);
+    void (__stdcall* closePage)(void*);
+    void* (__stdcall* bitmapCreate)(int, int, int, void*, int);
+    void (__stdcall* bitmapFill)(void*, int, int, int, int, unsigned long);
+    void (__stdcall* bitmapDestroy)(void*);
+    void (__stdcall* render)(void*, void*, int, int, int, int, int, int);
+    // Optional: draws the contents of form fields.
+    void* (__stdcall* formInit)(void*, PdfFormInfo*);
+    void (__stdcall* formExit)(void*);
+    void (__stdcall* formDraw)(void*, void*, void*, int, int, int, int, int, int);
+    void (__stdcall* formPageLoaded)(void*, void*);
+    void (__stdcall* formPageClosing)(void*, void*);
+    bool ok = false, forms = false;
+
+    Pdfium()
+    {
+        HMODULE dll = LoadAnyLocal({ L"pdfium.dll" }, "FPDF_LoadCustomDocument");
+        Bind(dll, init, "FPDF_InitLibrary");
+        Bind(dll, load, "FPDF_LoadCustomDocument");
+        Bind(dll, close, "FPDF_CloseDocument");
+        Bind(dll, pageCount, "FPDF_GetPageCount");
+        Bind(dll, pageSize, "FPDF_GetPageSizeByIndexF");
+        Bind(dll, loadPage, "FPDF_LoadPage");
+        Bind(dll, closePage, "FPDF_ClosePage");
+        Bind(dll, bitmapCreate, "FPDFBitmap_CreateEx");
+        Bind(dll, bitmapFill, "FPDFBitmap_FillRect");
+        Bind(dll, bitmapDestroy, "FPDFBitmap_Destroy");
+        Bind(dll, render, "FPDF_RenderPageBitmap");
+        Bind(dll, formInit, "FPDFDOC_InitFormFillEnvironment");
+        Bind(dll, formExit, "FPDFDOC_ExitFormFillEnvironment");
+        Bind(dll, formDraw, "FPDF_FFLDraw");
+        Bind(dll, formPageLoaded, "FORM_OnAfterLoadPage");
+        Bind(dll, formPageClosing, "FORM_OnBeforeClosePage");
+        ok = init && load && close && pageCount && pageSize && loadPage && closePage &&
+             bitmapCreate && bitmapFill && bitmapDestroy && render;
+        forms = formInit && formExit && formDraw && formPageLoaded && formPageClosing;
+        if (ok) init();
+    }
+};
+
+static const Pdfium& GetPdfium()
+{
+    static Pdfium pdfium;
+    return pdfium;
+}
+
+// PDFium is not thread-safe, so every call into it is made while holding this lock.
+struct PdfLock {
+    struct Mutex {
+        CRITICAL_SECTION cs;
+        Mutex() { InitializeCriticalSection(&cs); }
+    };
+    static CRITICAL_SECTION* Get()
+    {
+        static Mutex mutex;
+        return &mutex.cs;
+    }
+    PdfLock() { EnterCriticalSection(Get()); }
+    ~PdfLock() { LeaveCriticalSection(Get()); }
+    PdfLock(const PdfLock&) = delete;
+    PdfLock& operator=(const PdfLock&) = delete;
+};
+
+// One open PDF. The file is read on demand and may still be renamed or deleted.
+struct PdfDocument {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    PdfFileAccess access = {};
+    PdfFormInfo formInfo = {};
+    void* doc = nullptr;
+    void* form = nullptr;
+    int pages = 0;
+
+    PdfDocument() = default;
+    PdfDocument(const PdfDocument&) = delete;
+    PdfDocument& operator=(const PdfDocument&) = delete;
+
+    ~PdfDocument()
+    {
+        if (doc) {
+            PdfLock lock;
+            if (form) GetPdfium().formExit(form);
+            GetPdfium().close(doc);
+        }
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    }
+
+    static int ReadBlock(void* param, unsigned long position, unsigned char* buffer,
+                         unsigned long size)
+    {
+        OVERLAPPED at = {};
+        at.Offset = position;
+        DWORD got = 0;
+        return ReadFile(static_cast<HANDLE>(param), buffer, size, &got, &at) && got == size;
+    }
+
+    // Fails for damaged and password-protected files.
+    bool Open(const wchar_t* path)
+    {
+        const Pdfium& api = GetPdfium();
+        if (!api.ok) return false;
+        file = CreateFileW(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER size = {};
+        if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 0xFFFFFFFFLL)
+            return false;
+        access = { (unsigned long)size.QuadPart, ReadBlock, file };
+
+        PdfLock lock;
+        doc = api.load(&access, nullptr);
+        if (!doc) return false;
+        pages = api.pageCount(doc);
+        if (api.forms) {
+            formInfo.version = 2;
+            form = api.formInit(doc, &formInfo);
+        }
+        return pages > 0;
+    }
+
+    // Pixel size of a page scaled to fit inside the box, or to cover it.
+    // Returns 0 x 0 on failure.
+    SIZE PageSize(int index, SIZE box, bool cover, long long maxPixels = kMaxPixels) const
+    {
+        PdfSizeF points = {};
+        {
+            PdfLock lock;
+            if (!GetPdfium().pageSize(doc, index, &points)) return {};
+        }
+        const double w = points.width, h = points.height;
+        if (!(w > 0 && h > 0)) return {};
+        const double sx = box.cx / w, sy = box.cy / h;
+        double scale = cover ? std::max(sx, sy) : std::min(sx, sy);
+        scale = std::min({ scale, sqrt(maxPixels / (w * h)) * 0.999,
+                           65535.0 / w, 65535.0 / h });
+        return { std::max(1L, (LONG)(w * scale + 0.5)),
+                 std::max(1L, (LONG)(h * scale + 0.5)) };
+    }
+
+    // Renders a page on white at exactly the given size.
+    bool Render(int index, SIZE size, Image& img, const volatile bool& stop) const
+    {
+        if (!img.Allocate(size.cx, size.cy)) return false;
+        const Pdfium& api = GetPdfium();
+        PdfLock lock;
+        if (stop) return false; // may have waited a while for the lock
+
+        void* page = api.loadPage(doc, index);
+        if (!page) return false;
+        if (form) api.formPageLoaded(page, form);
+
+        const int w = img.width, h = img.height;
+        void* bitmap = api.bitmapCreate(w, h, 4 /* BGRA */, img.pixels.data(), w * 4);
+        if (bitmap) {
+            api.bitmapFill(bitmap, 0, 0, w, h, 0xFFFFFFFF);
+            api.render(bitmap, page, 0, 0, w, h, 0, 0x01 /* annotations */);
+            if (form) api.formDraw(form, bitmap, page, 0, 0, w, h, 0, 0x01);
+            api.bitmapDestroy(bitmap);
+        }
+
+        if (form) api.formPageClosing(page, form);
+        api.closePage(page);
+        return bitmap != nullptr;
+    }
+};
+
 // ================================================================ Animation decoder
 
 // Decodes one frame at a time. wuffs.dll keeps the composited canvas.
@@ -355,10 +558,9 @@ struct AnimPlayer {
 // ================================================================ Pictures
 
 struct Picture {
-    Image full; // may be a reduced JPEG; frame 0 of an animation
+    Image full; // no larger than zoom needs; frame 0 of an animation
     Image fit; // copy scaled to the view; empty if not needed
     SIZE source = {}; // true image size
-    std::shared_ptr<std::vector<BYTE>> bytes; // set only if 'full' is reduced
     std::shared_ptr<AnimPlayer> anim; // set for animations only
     uint32_t loops = 0; // 0 = forever
 
@@ -477,6 +679,35 @@ static bool Downscale(const Image& src, Image& dst, const volatile bool& stop)
     return true;
 }
 
+// Writes a smaller copy of src at exactly the given size, which must not exceed src.
+static bool Resample(const Image& src, SIZE size, Image& out, const volatile bool& stop)
+{
+    Image half;
+    const Image* from = &src;
+    while (!stop && from->width >= size.cx * 2 && from->height >= size.cy * 2) {
+        Image next = Halve(*from);
+        half = std::move(next);
+        from = &half;
+    }
+    if (stop) return false;
+    if (from == &half && half.width == size.cx && half.height == size.cy) {
+        out = std::move(half);
+        return true;
+    }
+    return out.Allocate(size.cx, size.cy) && Downscale(*from, out, stop);
+}
+
+// Zoom shows an image at the size that covers the screen, so more pixels than that
+// are never seen. Dropping them here lets zoom copy pixels 1:1.
+static void CapToScreen(Picture& pic, SIZE screen, const volatile bool& stop)
+{
+    if (pic.Animated()) return;
+    const double scale = CoverScale(pic.full, screen.cx, screen.cy);
+    if (scale >= 1.0) return;
+    Image out;
+    if (Resample(pic.full, Scaled(pic.full, scale), out, stop)) pic.full = std::move(out);
+}
+
 // Builds the copy that is drawn 1:1 in a view of the given box size.
 static void Shrink(Picture& pic, SIZE box, const volatile bool& stop)
 {
@@ -484,26 +715,14 @@ static void Shrink(Picture& pic, SIZE box, const volatile bool& stop)
     if (pic.Animated()) return; // animations are drawn from the full frames
     const SIZE size = FitSize(pic.source, box);
     if (size.cx >= pic.full.width || size.cy >= pic.full.height) return;
-
-    Image half;
-    const Image* src = &pic.full;
-    while (!stop && src->width >= size.cx * 2 && src->height >= size.cy * 2) {
-        Image next = Halve(*src);
-        half = std::move(next);
-        src = &half;
-    }
-    if (src->width == size.cx && src->height == size.cy)
-        pic.fit = std::move(half);
-    else if (!pic.fit.Allocate(size.cx, size.cy) || !Downscale(*src, pic.fit, stop))
-        pic.fit = Image();
+    if (!Resample(pic.full, size, pic.fit, stop)) pic.fit = Image();
 }
 
 // ================================================================ Decoding
 
-// With 'screen' set, decodes for display: fast, and at 1/2, 1/4 or 1/8 size if that
-// still fills the screen. Without it, decodes at full size and quality.
-static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img,
-                       const SIZE* screen = nullptr, SIZE* source = nullptr)
+// Decodes at 1/2, 1/4 or 1/8 size if that still covers the screen, so the same
+// pixels serve both normal viewing and zoom.
+static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img, SIZE screen, SIZE& source)
 {
     const Codecs& c = GetCodecs();
     if (!c.tjInit || !c.tjHeader || !c.tjDecode || !c.tjDestroy) return false;
@@ -516,15 +735,15 @@ static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img,
         return false;
 
     int d = 1;
-    if (screen) {
-        const double need = std::min((double)screen->cx / w, (double)screen->cy / h);
-        while (d < 8 && 1.0 / (d * 2) >= need) d *= 2;
-    }
-    if (source) *source = { w, h };
+    const double need = std::max((double)screen.cx / w, (double)screen.cy / h);
+    while (d < 8 && (1.0 / (d * 2) >= need ||
+                     (long long)((w + d - 1) / d) * ((h + d - 1) / d) > kMaxPixels))
+        d *= 2;
+    source = { w, h };
     if (!img.Allocate((w + d - 1) / d, (h + d - 1) / d)) return false;
 
     const bool cmyk = space == 3 || space == 4; // CMYK or YCCK
-    const int flags = screen ? 256 /* fast upsample */ | 2048 /* fast DCT */ : 0;
+    const int flags = 256 /* fast upsample */ | 2048 /* fast DCT */;
     if (c.tjDecode(tj.get(), data.data(), (unsigned long)data.size(), img.pixels.data(),
                    img.width, img.width * 4, img.height,
                    cmyk ? 11 /* CMYK */ : 8 /* BGRA */, flags) != 0) {
@@ -683,11 +902,9 @@ static bool Decode(const std::shared_ptr<std::vector<BYTE>>& bytes, Picture& pic
     const BYTE* d = data.data();
 
     bool ok = false;
-    if (d[0] == 0xFF && d[1] == 0xD8) {
-        ok = DecodeJpeg(data, pic.full, &screen, &pic.source);
-        if (ok && pic.full.width < pic.source.cx) pic.bytes = bytes;
-        return ok;
-    }
+    if (d[0] == 0xFF && d[1] == 0xD8)
+        return DecodeJpeg(data, pic.full, screen, pic.source);
+
     const bool webp = memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0;
     if (webp || memcmp(d, "GIF8", 4) == 0) {
         ok = DecodeGifOrWebp(bytes, pic, webp, stop); // flattens each frame itself
@@ -1026,9 +1243,10 @@ struct Slot {
     bool busy = false, failed = false;
 };
 
-// One open file: a ZIP archive or a standalone image.
+// One open file: a ZIP archive, a PDF or a standalone image.
 struct Session {
-    Archive archive; // unused for a standalone image
+    Archive archive; // used for ZIP files only
+    std::shared_ptr<PdfDocument> pdf; // used for PDF files only
     std::wstring path, single; // full path and file name
     Stamp stamp;
     std::vector<Slot> slots;
@@ -1055,6 +1273,8 @@ struct Session {
         }
         DeleteCriticalSection(&cs);
     }
+
+    bool Paged() const { return pdf || !archive.pages.empty(); }
 
     void Cancel() // does not wait
     {
@@ -1125,18 +1345,34 @@ struct Session {
         WakeAllConditionVariable(&cv);
     }
 
+    bool Start(LPTHREAD_START_ROUTINE routine)
+    {
+        HANDLE t = CreateThread(nullptr, 0, routine, this, 0, nullptr);
+        if (!t) return false;
+        threads.push_back(t);
+        return true;
+    }
+
     // Starts the threads. Standalone files are read in the background too.
     bool Open(const wchar_t* file, SIZE view, SIZE monitor)
     {
         path = file;
         stamp = FileStamp(file);
         const bool zip = IsZip(file);
-        if (zip ? !archive.Open(file) : !IsSupportedImage(file)) return false;
+        if (IsPdf(file)) {
+            pdf = std::make_shared<PdfDocument>();
+            if (!pdf->Open(file)) return false;
+        } else if (zip ? !archive.Open(file) : !IsSupportedImage(file)) {
+            return false;
+        }
         single = PathFindFileNameW(file);
         GetCodecs();
         SetBox(view);
         screen = monitor;
-        slots.resize(zip ? archive.pages.size() : 1);
+        slots.resize(pdf ? (size_t)pdf->pages : zip ? archive.pages.size() : 1);
+
+        // PDFium renders one page at a time, so a single thread is enough.
+        if (pdf) return Start(RenderThread);
 
         int decoders = 1;
         if (zip) {
@@ -1144,12 +1380,8 @@ struct Session {
             GetSystemInfo(&si);
             decoders = std::clamp((int)si.dwNumberOfProcessors - 1, 1, 3);
         }
-        for (int i = 0; i <= decoders; ++i) {
-            HANDLE t = CreateThread(nullptr, 0, i ? DecodeThread : ExtractThread,
-                                    this, 0, nullptr);
-            if (!t) return false;
-            threads.push_back(t);
-        }
+        for (int i = 0; i <= decoders; ++i)
+            if (!Start(i ? DecodeThread : ExtractThread)) return false;
         return true;
     }
 
@@ -1178,6 +1410,7 @@ struct Session {
     void Extract(size_t page);
     void ExtractLoop();
     void DecodeLoop();
+    void RenderLoop();
 
     static DWORD WINAPI ExtractThread(void* p)
     {
@@ -1187,6 +1420,11 @@ struct Session {
     static DWORD WINAPI DecodeThread(void* p)
     {
         static_cast<Session*>(p)->DecodeLoop();
+        return 0;
+    }
+    static DWORD WINAPI RenderThread(void* p)
+    {
+        static_cast<Session*>(p)->RenderLoop();
         return 0;
     }
 };
@@ -1294,10 +1532,12 @@ void Session::DecodeLoop()
         std::shared_ptr<Picture> picture;
         try {
             picture = std::make_shared<Picture>();
-            if (Decode(bytes, *picture, screen, stop))
+            if (Decode(bytes, *picture, screen, stop)) {
+                CapToScreen(*picture, screen, stop);
                 Shrink(*picture, view, stop);
-            else
+            } else {
                 picture.reset();
+            }
         } catch (...) {
             picture.reset();
         }
@@ -1310,6 +1550,42 @@ void Session::DecodeLoop()
             stored -= slots[page].bytes->size();
             slots[page].bytes.reset();
         }
+        WakeAllConditionVariable(&cv);
+    }
+    LeaveCriticalSection(&cs);
+}
+
+// PDF pages are rendered large enough to cover the monitor, ready for zooming.
+void Session::RenderLoop()
+{
+    EnterCriticalSection(&cs);
+    while (!stop) {
+        size_t page = FirstInWindow([](const Slot& s) {
+            return !s.picture && !s.failed;
+        });
+        if (page == slots.size()) {
+            SleepConditionVariableCS(&cv, &cs, INFINITE);
+            continue;
+        }
+        const SIZE view = box;
+        LeaveCriticalSection(&cs);
+
+        std::shared_ptr<Picture> picture;
+        try {
+            picture = std::make_shared<Picture>();
+            picture->source = pdf->PageSize((int)page, screen, false);
+            const SIZE large = pdf->PageSize((int)page, screen, true, kMaxZoomPixels);
+            if (pdf->Render((int)page, large, picture->full, stop))
+                Shrink(*picture, view, stop);
+            else
+                picture.reset();
+        } catch (...) {
+            picture.reset();
+        }
+
+        EnterCriticalSection(&cs);
+        if (!picture) slots[page].failed = true;
+        else if (Near(page)) slots[page].picture = picture;
         WakeAllConditionVariable(&cv);
     }
     LeaveCriticalSection(&cs);
@@ -1331,7 +1607,6 @@ struct Viewer {
     Listing listing;
     std::shared_ptr<Picture> shown;
     SIZE size = {}, told = {}; // current image size; last size sent to Opus
-    Image sharp; // full-size JPEG, decoded for zoom
     size_t page = 0;
     int dir = 1; // browsing direction
     bool pending = false; // a step is posted but not yet handled
@@ -1355,8 +1630,7 @@ struct Viewer {
 static const Image& Current(const Viewer* v)
 {
     const Picture& pic = *v->shown;
-    if (v->frame && pic.anim) return pic.anim->canvas;
-    return v->sharp.pixels.empty() ? pic.full : v->sharp;
+    return v->frame && pic.anim ? pic.anim->canvas : pic.full;
 }
 
 static MONITORINFO Monitor(HWND hwnd)
@@ -1411,7 +1685,7 @@ static BITMAPINFO DibInfo(int width, int height)
 }
 
 // An image of the right size is copied 1:1, which is much faster than stretching.
-// 'fast' trades scaling quality for speed during animation playback.
+// 'fast' trades scaling quality for speed during animation playback and zoom.
 static void Draw(HDC dc, const Image& img, const RECT& dst, bool fast)
 {
     BITMAPINFO bi = DibInfo(img.width, img.height);
@@ -1488,11 +1762,11 @@ static LONG VisibleBottom(HWND hwnd, const RECT& client)
     return bottom > client.top ? bottom : client.bottom;
 }
 
-// Shows error messages for any file, and the page number for ZIP archives only.
+// Shows error messages for any file, and the page number for ZIP and PDF files.
 static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
 {
     std::wstring text = v->message;
-    if (text.empty() && v->counter && v->session && !v->session->archive.pages.empty())
+    if (text.empty() && v->counter && v->session && v->session->Paged())
         text = std::to_wstring(v->page + 1) + L" / " +
                std::to_wstring(v->session->slots.size());
     if (text.empty()) return;
@@ -1570,7 +1844,7 @@ static void Paint(HWND hwnd, Viewer* v)
 // ================================================================ Fullscreen zoom
 
 // The image covers the whole overlay, so no background fill is needed.
-// Scales straight from the decoded pixels; COLORONCOLOR keeps panning fast.
+// Large images were capped to this size already and are copied 1:1.
 static void PaintZoom(HWND zoom, Viewer* v)
 {
     PAINTSTRUCT ps;
@@ -1581,11 +1855,7 @@ static void PaintZoom(HWND zoom, Viewer* v)
         const Image& img = Current(v);
         SIZE s = Scaled(img, CoverScale(img, Width(screen), Height(screen)));
         RECT dst = { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy };
-        BITMAPINFO bi = DibInfo(img.width, img.height);
-        SetStretchBltMode(dc, COLORONCOLOR);
-        StretchDIBits(dc, dst.left, dst.top, Width(dst), Height(dst),
-                      0, 0, img.width, img.height,
-                      img.pixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        Draw(dc, img, dst, true);
     }
     EndPaint(zoom, &ps);
 }
@@ -1668,17 +1938,6 @@ static void EndZoom(HWND hwnd, Viewer* v)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-// Decodes a reduced JPEG again at full size, only when zooming needs it.
-static void EnsureSharp(Viewer* v)
-{
-    if (!v->shown || !v->shown->bytes || !v->sharp.pixels.empty()) return;
-    try {
-        if (!DecodeJpeg(*v->shown->bytes, v->sharp)) v->sharp = Image();
-    } catch (...) {
-        v->sharp = Image();
-    }
-}
-
 static void BeginZoom(HWND hwnd, Viewer* v)
 {
     if (v->zooming || !v->shown) return;
@@ -1691,7 +1950,6 @@ static void BeginZoom(HWND hwnd, Viewer* v)
     HWND root = GetAncestor(hwnd, GA_ROOT);
     if (GetForegroundWindow() != root) SetForegroundWindow(root);
 
-    EnsureSharp(v);
     RECT screen = Monitor(hwnd).rcMonitor;
     v->zoom = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                               kZoomClass, L"", WS_POPUP,
@@ -1824,7 +2082,6 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     // Drop everything that belonged to the previous image before switching.
     SetRectEmpty(&v->view);
     v->panX = v->panY = 0;
-    v->sharp = Image();
 
     v->shown = picture;
     v->size = picture->source;
@@ -1832,7 +2089,6 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     StartAnimation(hwnd, v);
     LockView(hwnd, v);
     NotifySize(hwnd, v); // before painting; a resize arrives as WM_SIZE
-    if (v->zooming) EnsureSharp(v);
     UpdateZoom(v, true);
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
@@ -1852,11 +2108,11 @@ static void ShowPage(HWND hwnd, Viewer* v, long long page)
     }
     KillTimer(hwnd, kAnimTimer);
     v->shown.reset();
-    v->sharp = Image();
     v->frame = 0;
     v->size = {};
     SetRectEmpty(&v->view);
     v->message = L"Cannot display " + v->session->Name(v->page);
+    if (v->session->pdf) v->message += L" (page " + std::to_wstring(v->page + 1) + L")";
     EndZoom(hwnd, v);
     UpdateWindow(hwnd);
 }
@@ -1908,7 +2164,7 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time
         StepPage(hwnd, v, 1);
         return true;
     case VK_HOME: case VK_END: {
-        // Jumps stay inside the current archive.
+        // Jumps stay inside the current archive or PDF.
         long long target = key == VK_HOME ? 0 : (long long)v->session->slots.size() - 1;
         if (target == (long long)v->page) return v->zooming;
         StepPage(hwnd, v, target - (long long)v->page);
@@ -1994,7 +2250,7 @@ static std::shared_ptr<Session> Acquire(HWND hwnd, Viewer* v, const wchar_t* pat
     auto s = std::make_shared<Session>();
     RECT m = Monitor(hwnd).rcMonitor;
     if (!s->Open(path, Box(hwnd), { Width(m), Height(m) })) return nullptr;
-    if (!IsZip(path)) {
+    if (!IsDocument(path)) {
         v->cache.push_back(s);
         while (v->cache.size() > kKeepFiles) {
             Retire(v, v->cache.front());
@@ -2034,7 +2290,7 @@ static void RefreshListing(Listing& list, const std::wstring& folder)
 // Preloads two files ahead and one behind, in name order.
 static void Prefetch(HWND hwnd, Viewer* v)
 {
-    if (!v->session || IsZip(v->session->path.c_str())) return;
+    if (!v->session || IsDocument(v->session->path.c_str())) return;
     const std::wstring path = v->session->path;
     const size_t cut = path.find_last_of(L"\\/") + 1;
     const std::wstring folder = path.substr(0, cut), name = path.substr(cut);
@@ -2072,7 +2328,7 @@ static void Unload(HWND hwnd, Viewer* v)
     KillTimer(hwnd, kAnimTimer);
     EndZoom(hwnd, v);
     if (v->session) {
-        if (IsZip(v->session->path.c_str())) Retire(v, v->session);
+        if (IsDocument(v->session->path.c_str())) Retire(v, v->session);
         v->session.reset();
     }
     v->page = v->frame = 0;
@@ -2087,7 +2343,6 @@ static void Clear(HWND hwnd, Viewer* v)
     KillTimer(hwnd, kCounterTimer);
     Unload(hwnd, v);
     v->shown.reset();
-    v->sharp = Image();
     SetRectEmpty(&v->view);
     v->counter = false;
 }
@@ -2323,14 +2578,15 @@ PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
     info->dwVersionHigh = MAKELONG(0, 1);
     info->dwVersionLow = 0;
     Copy(info->lpszHandleExts, info->cchHandleExtsMax,
-         L".zip;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl;.gif");
+         L".zip;.pdf;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl;.gif");
     Copy(info->lpszName, info->cchNameMax, L"Viewer");
     info->uiMajorFileType = DVPMajorType_Image;
     info->idPlugin = kPluginGuid;
     return TRUE;
 }
 
-PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND, LPWSTR name, LPVIEWERPLUGINFILEINFOW info, HANDLE)
+PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND hwnd, LPWSTR name, LPVIEWERPLUGINFILEINFOW info,
+                                     HANDLE)
 {
     if (!name || !info) return FALSE;
     SIZE size = {};
@@ -2339,6 +2595,11 @@ PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND, LPWSTR name, LPVIEWERPLUGINFILEINFOW 
             Archive archive;
             if (!archive.Open(name)) return FALSE;
             if (!ProbeDimensions(archive, size)) size = {};
+        } else if (IsPdf(name)) {
+            PdfDocument pdf;
+            if (!pdf.Open(name)) return FALSE;
+            RECT m = Monitor(hwnd).rcMonitor;
+            size = pdf.PageSize(0, { Width(m), Height(m) }, false);
         } else if (!IsSupportedImage(name) || !ProbeFile(name, size)) {
             return FALSE; // Opus can still try its own viewer
         }
