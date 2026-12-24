@@ -2324,7 +2324,7 @@ PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
     info->dwVersionLow = 0;
     Copy(info->lpszHandleExts, info->cchHandleExtsMax,
          L".zip;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl;.gif");
-    Copy(info->lpszName, info->cchNameMax, L"Image Viewer");
+    Copy(info->lpszName, info->cchNameMax, L"Viewer");
     info->uiMajorFileType = DVPMajorType_Image;
     info->idPlugin = kPluginGuid;
     return TRUE;
