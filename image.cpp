@@ -38,7 +38,6 @@ extern "C" {
 // ================================================================ Settings
 
 static const UINT kCounterMs = 100; // counter hides after this idle time
-static const UINT kTopMs = 250; // [TOPMOST] how often the topmost state is re-applied
 static const size_t kCacheMB = 512; // memory for extracted pages
 static const size_t kAnimMB = 256; // decoded frames kept per animated WebP
 static const size_t kMaxFileBytes = 256u * 1024 * 1024; // largest single image file
@@ -48,12 +47,10 @@ static const int kBackColor = COLOR_BTNFACE; // fills any space around an image
 static HINSTANCE g_module;
 static const wchar_t kClass[] = L"DOpusImageViewer";
 static const wchar_t kZoomClass[] = L"DOpusImageViewerZoom";
-static const wchar_t kHostClass[] = L"dopus.viewpicframe"; // [TOPMOST]
 static const UINT kPageReady = WM_APP + 1;
 static const UINT kTurnFile = WM_APP + 2; // wParam = DVIEWERACTION_PREV or _NEXT
 static const UINT_PTR kCounterTimer = 1;
 static const UINT_PTR kAnimTimer = 2;
-static const UINT_PTR kTopTimer = 3; // [TOPMOST]
 
 // {C4A7D2E1-5B38-4A9C-9E64-1F0B7A83D516}
 static const GUID kPluginGuid =
@@ -1378,7 +1375,6 @@ struct Viewer {
     bool counter = false;
     POINT last = {};
     HHOOK keys = nullptr; // keyboard interception
-    HWINEVENTHOOK foreground = nullptr; // [TOPMOST] foreground window changes
 
     size_t frame = 0; // current animation frame
     uint32_t played = 0; // completed animation loops
@@ -1414,62 +1410,6 @@ static SIZE Box(HWND hwnd)
     GetClientRect(hwnd, &rc);
     if (IsRectEmpty(&rc)) rc = Monitor(hwnd).rcMonitor;
     return { Width(rc), Height(rc) };
-}
-
-// ================================================================ Always on top [TOPMOST]
-
-// The standalone viewer frame, or nullptr (for example in a Lister preview pane).
-static HWND HostFrame(HWND hwnd)
-{
-    HWND root = GetAncestor(hwnd, GA_ROOT);
-    if (!root) return nullptr;
-    wchar_t cls[64] = {};
-    GetClassNameW(root, cls, 64);
-    return lstrcmpiW(cls, kHostClass) == 0 ? root : nullptr;
-}
-
-static void RaiseFrame(HWND root)
-{
-    if (!root || !IsWindow(root) || IsIconic(root)) return;
-    // A disabled frame has a modal dialog open; do not cover it.
-    if (!IsWindowEnabled(root)) return;
-
-    // Do not push the frame over an open menu.
-    GUITHREADINFO gui = {};
-    gui.cbSize = sizeof(gui);
-    if (GetGUIThreadInfo(GetWindowThreadProcessId(root, nullptr), &gui) &&
-        (gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)))
-        return;
-
-    SetWindowPos(root, HWND_TOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-}
-
-// Raises the frame, then puts the zoom overlay (if any) above it.
-static void KeepOnTop(HWND hwnd, HWND zoom)
-{
-    HWND root = HostFrame(hwnd);
-    if (!root) return;
-    RaiseFrame(root);
-    if (zoom && IsWindow(zoom))
-        SetWindowPos(zoom, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-}
-
-static BOOL CALLBACK RaiseThreadViewer(HWND top, LPARAM)
-{
-    HWND viewer = FindWindowExW(top, nullptr, kClass, nullptr);
-    if (viewer) {
-        Viewer* v = reinterpret_cast<Viewer*>(GetWindowLongPtrW(viewer, GWLP_USERDATA));
-        if (v) KeepOnTop(viewer, v->zoom);
-    }
-    return TRUE;
-}
-
-// Runs on the viewer's own thread whenever any program changes the foreground window.
-static void CALLBACK ForegroundHook(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD)
-{
-    EnumThreadWindows(GetCurrentThreadId(), RaiseThreadViewer, 0);
 }
 
 // ================================================================ Drawing
@@ -1753,7 +1693,6 @@ static void EndZoom(HWND hwnd, Viewer* v)
     v->zoom = nullptr;
     if (zoom) DestroyWindow(zoom);
     if (GetCapture() == hwnd) ReleaseCapture();
-    KeepOnTop(hwnd, nullptr); // [TOPMOST]
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -1768,7 +1707,6 @@ static void BeginZoom(HWND hwnd, Viewer* v)
 
     HWND root = GetAncestor(hwnd, GA_ROOT);
     if (GetForegroundWindow() != root) SetForegroundWindow(root);
-    KeepOnTop(hwnd, nullptr); // [TOPMOST]
 
     RECT screen = Monitor(hwnd).rcMonitor;
     v->zoom = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -1780,7 +1718,6 @@ static void BeginZoom(HWND hwnd, Viewer* v)
     v->zooming = true;
     SetCapture(hwnd);
     ShowWindow(v->zoom, SW_SHOWNOACTIVATE);
-    KeepOnTop(hwnd, v->zoom); // [TOPMOST]
     UpdateZoom(v, true);
 }
 
@@ -1871,7 +1808,6 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     StartAnimation(hwnd, v);
     LockView(hwnd, v);
     NotifySize(hwnd, v); // before painting; a resize arrives as WM_SIZE
-    KeepOnTop(hwnd, v->zoom); // [TOPMOST]
     UpdateZoom(v, true);
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
@@ -1961,8 +1897,9 @@ static HWND ViewerFor(HWND target)
         return reinterpret_cast<HWND>(GetWindowLongPtrW(target, GWLP_USERDATA));
     if (lstrcmpiW(cls, L"Edit") == 0) return nullptr;
 
-    HWND root = HostFrame(target); // [TOPMOST] same class check as before, now shared
-    if (!root) return nullptr;
+    HWND root = GetAncestor(target, GA_ROOT);
+    GetClassNameW(root, cls, 64);
+    if (lstrcmpiW(cls, L"dopus.viewpicframe") != 0) return nullptr;
     return FindWindowExW(root, nullptr, kClass, nullptr);
 }
 
@@ -2039,30 +1976,17 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
         GetCursorPos(&v->last);
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
-        if (HostFrame(hwnd)) { // [TOPMOST] standalone viewer only
-            v->foreground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-                                            nullptr, ForegroundHook, 0, 0,
-                                            WINEVENT_OUTOFCONTEXT);
-            SetTimer(hwnd, kTopTimer, kTopMs, nullptr);
-            KeepOnTop(hwnd, nullptr);
-        }
         return 0;
 
-    case DVPLUGINMSG_LOADW: {
-        BOOL loaded = Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
-        KeepOnTop(hwnd, v->zoom); // [TOPMOST]
-        return loaded;
-    }
+    case DVPLUGINMSG_LOADW:
+        return Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
 
     case kTurnFile: {
         // Opus may load another file or destroy this window during the call,
         // so v must not be used afterwards.
-        HWND root = HostFrame(hwnd); // [TOPMOST] remember it before the call
-        KeepOnTop(hwnd, v->zoom);
         NMHDR nmh = { hwnd, static_cast<UINT_PTR>(wp), static_cast<UINT>(DVPN_BUTTONACTION) };
         SendMessageW(GetParent(hwnd), WM_NOTIFY, nmh.idFrom,
                      reinterpret_cast<LPARAM>(&nmh));
-        RaiseFrame(root); // [TOPMOST] safe even if hwnd is gone
         return 0;
     }
 
@@ -2165,10 +2089,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (HandleKey(hwnd, v, wp)) return 0;
         break;
 
-    case WM_SHOWWINDOW: // [TOPMOST]
-        if (wp) KeepOnTop(hwnd, v->zoom);
-        break;
-
     case WM_TIMER:
         if (wp == kCounterTimer) {
             KillTimer(hwnd, kCounterTimer);
@@ -2176,8 +2096,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wp == kAnimTimer) {
             NextFrame(hwnd, v);
-        } else if (wp == kTopTimer) { // [TOPMOST]
-            KeepOnTop(hwnd, v->zoom);
         }
         return 0;
 
@@ -2186,7 +2104,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         if (v->session) v->session->SetBox(Box(hwnd)); // pre-scale later pages
         LockView(hwnd, v);
-        KeepOnTop(hwnd, v->zoom); // [TOPMOST]
         UpdateZoom(v);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -2201,9 +2118,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         if (v->keys) UnhookWindowsHookEx(v->keys);
         v->keys = nullptr;
-        if (v->foreground) UnhookWinEvent(v->foreground); // [TOPMOST]
-        v->foreground = nullptr;
-        KillTimer(hwnd, kTopTimer);
         Clear(hwnd, v);
         return 0;
 
