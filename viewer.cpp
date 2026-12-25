@@ -14,6 +14,7 @@
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -42,17 +43,21 @@ static const DWORD kTurnTimeoutMs = 1000; // longest wait for Opus to load the n
 static const size_t kCacheMB = 512; // memory for extracted pages
 static const size_t kMaxFileBytes = 256u * 1024 * 1024; // largest single image file
 static const size_t kMaxPsdBytes = 1024u * 1024 * 1024; // largest PSD / PSB file
+static const size_t kMaxPdfBytes = 1024u * 1024 * 1024; // largest PDF inside a ZIP
+static const size_t kPrefetchDocBytes = 64u * 1024 * 1024; // larger PDF / PSD entries wait
+static const size_t kProbePdfBytes = 64u * 1024 * 1024; // largest PDF extracted to identify
 static const size_t kPsdCacheBytes = 768u * 1024 * 1024; // memory for decoded PSD layers
 static const size_t kProbeBytes = 64u * 1024; // first read when probing a file
 static const long long kMaxPixels = 100000000LL; // largest decoded image
 static const long long kMaxZoomPixels = 32000000LL; // largest rendered PDF page
 static const size_t kKeepFiles = 6; // standalone images kept ready per viewer
 static const int kBackColor = COLOR_BTNFACE; // fills any space around an image
+static const long long kLastPage = LLONG_MAX; // clamped to the last page
 
 static HINSTANCE g_module;
 static const wchar_t kClass[] = L"DOpusImageViewer";
 static const wchar_t kZoomClass[] = L"DOpusImageViewerZoom";
-static const UINT kStep = WM_APP + 1; // lParam = signed page step
+static const UINT kStep = WM_APP + 1; // wParam = jump to an end, lParam = direction
 static const UINT kPrefetch = WM_APP + 2;
 static const UINT kLayersReady = WM_APP + 3; // a PSD has been composited again
 static const UINT_PTR kCounterTimer = 1;
@@ -89,7 +94,7 @@ static bool IsDocument(const wchar_t* path)
     return IsZip(path) || IsPdf(path) || IsPsd(path);
 }
 
-// Formats the plugin can decode, both as standalone files and as ZIP entries.
+// Still and animated image formats the plugin can decode.
 static bool IsSupportedImage(const wchar_t* path)
 {
     const wchar_t* ext = PathFindExtensionW(path);
@@ -405,9 +410,11 @@ struct PdfLock {
     PdfLock& operator=(const PdfLock&) = delete;
 };
 
-// One open PDF. The file is read on demand and may still be renamed or deleted.
+// One open PDF, read from a file or from memory. A file is read on demand and may
+// still be renamed or deleted.
 struct PdfDocument {
     HANDLE file = INVALID_HANDLE_VALUE;
+    std::shared_ptr<std::vector<BYTE>> data; // used when opened from memory
     PdfFileAccess access = {};
     PdfFormInfo formInfo = {};
     void* doc = nullptr;
@@ -437,11 +444,19 @@ struct PdfDocument {
         return ReadFile(static_cast<HANDLE>(param), buffer, size, &got, &at) && got == size;
     }
 
+    static int ReadMemory(void* param, unsigned long position, unsigned char* buffer,
+                          unsigned long size)
+    {
+        const std::vector<BYTE>& bytes = *static_cast<const std::vector<BYTE>*>(param);
+        if (position > bytes.size() || size > bytes.size() - position) return 0;
+        memcpy(buffer, bytes.data() + position, size);
+        return 1;
+    }
+
     // Fails for damaged and password-protected files.
     bool Open(const wchar_t* path)
     {
-        const Pdfium& api = GetPdfium();
-        if (!api.ok) return false;
+        if (!GetPdfium().ok) return false;
         file = CreateFileW(path, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
@@ -450,7 +465,22 @@ struct PdfDocument {
         if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 0xFFFFFFFFLL)
             return false;
         access = { (unsigned long)size.QuadPart, ReadBlock, file };
+        return LoadDocument();
+    }
 
+    bool OpenMemory(std::shared_ptr<std::vector<BYTE>> bytes)
+    {
+        if (!GetPdfium().ok || !bytes || bytes->empty() ||
+            (unsigned long long)bytes->size() > 0xFFFFFFFFULL)
+            return false;
+        data = std::move(bytes);
+        access = { (unsigned long)data->size(), ReadMemory, data.get() };
+        return LoadDocument();
+    }
+
+    bool LoadDocument()
+    {
+        const Pdfium& api = GetPdfium();
         PdfLock lock;
         doc = api.load(&access, nullptr);
         if (!doc) return false;
@@ -920,7 +950,7 @@ struct PsdPatch {
 // One open PSD or PSB. Used by the session thread only, except for 'layers' and
 // 'children', which never change after loading.
 struct PsdDocument {
-    std::vector<BYTE> data; // borrowed by the handle until closed
+    std::shared_ptr<std::vector<BYTE>> data; // borrowed by the handle until closed
     void* handle = nullptr;
     int width = 0, height = 0; // canvas size
     bool merged = false; // the file holds a flattened image
@@ -936,12 +966,17 @@ struct PsdDocument {
     PsdDocument& operator=(const PsdDocument&) = delete;
     ~PsdDocument() { if (handle) GetPsd().close(handle); }
 
+    // Reads the file, unless 'data' was already filled from an archive.
     bool Load(const wchar_t* path, SIZE screen)
     {
         const PsdApi& api = GetPsd();
-        const long long total = ReadStart(path, data, kMaxPsdBytes);
-        if (total <= 0 || total > (long long)kMaxPsdBytes) return false;
-        handle = api.open(data.data(), data.size());
+        if (!data) {
+            data = std::make_shared<std::vector<BYTE>>();
+            const long long total = ReadStart(path, *data, kMaxPsdBytes);
+            if (total <= 0 || total > (long long)kMaxPsdBytes) return false;
+        }
+        if (data->empty() || data->size() > kMaxPsdBytes) return false;
+        handle = api.open(data->data(), data->size());
         PsdInfo info = {};
         if (!handle || !api.info(handle, &info) || !SizeAllowed(info.width, info.height))
             return false;
@@ -1556,7 +1591,26 @@ static CreateObjectFn LoadSevenZip()
 struct Entry {
     UINT32 index;
     std::wstring name;
+    UINT64 size; // uncompressed
 };
+
+// PDF and PSD entries are opened as documents of their own.
+static bool IsEmbeddedDocument(const wchar_t* name)
+{
+    return IsPdf(name) || IsPsd(name);
+}
+
+// Entries that can be shown. Documents need their library to be present.
+static bool IsArchivePage(const wchar_t* name)
+{
+    return IsSupportedImage(name) || (IsPdf(name) && GetPdfium().ok) ||
+           (IsPsd(name) && GetPsd().ok);
+}
+
+static size_t EntryLimit(const wchar_t* name)
+{
+    return IsPdf(name) ? kMaxPdfBytes : IsPsd(name) ? kMaxPsdBytes : kMaxFileBytes;
+}
 
 struct Archive {
     IInArchive_* handler = nullptr;
@@ -1591,15 +1645,18 @@ struct Archive {
         UINT32 count = 0;
         handler->GetNumberOfItems(&count);
         for (UINT32 i = 0; i < count; ++i) {
-            PROPVARIANT name = {}, isDir = {};
+            PROPVARIANT name = {}, isDir = {}, size = {};
             handler->GetProperty(i, 3 /* path */, &name);
             handler->GetProperty(i, 6 /* folder */, &isDir);
+            handler->GetProperty(i, 7 /* size */, &size);
             bool folder = isDir.vt == VT_BOOL && isDir.boolVal != VARIANT_FALSE;
             if (!folder && name.vt == VT_BSTR && name.bstrVal &&
-                !wcsstr(name.bstrVal, L"__MACOSX") && IsSupportedImage(name.bstrVal))
-                pages.push_back({ i, name.bstrVal });
+                !wcsstr(name.bstrVal, L"__MACOSX") && IsArchivePage(name.bstrVal))
+                pages.push_back({ i, name.bstrVal,
+                                  size.vt == VT_UI8 ? size.uhVal.QuadPart : 0 });
             PropVariantClear(&name);
             PropVariantClear(&isDir);
+            PropVariantClear(&size);
         }
         std::sort(pages.begin(), pages.end(), [](const Entry& a, const Entry& b) {
             return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
@@ -1728,19 +1785,29 @@ static bool ProbeData(const std::vector<BYTE>& data, SIZE& size)
     return true;
 }
 
-// Size of the first sorted image in an archive.
-static bool ProbeDimensions(Archive& archive, SIZE& size)
+// Size of the first sorted entry in an archive.
+static bool ProbeDimensions(Archive& archive, SIZE screen, SIZE& size)
 {
     if (!archive.handler || archive.pages.empty()) return false;
 
-    UINT32 index = archive.pages[0].index;
+    const Entry& first = archive.pages[0];
+    const bool pdf = IsPdf(first.name.c_str());
+    // A PDF has to be extracted completely, so large ones are not identified.
+    if (pdf && first.size > kProbePdfBytes) return false;
+
+    UINT32 index = first.index;
     ProbeExtractor* callback = new ProbeExtractor(index);
-    callback->out->limit = kProbeBytes; // only the header is needed
+    callback->out->limit = pdf ? kProbePdfBytes : kProbeBytes; // images need the header only
     archive.handler->Extract(&index, 1, 0, callback);
-    std::vector<BYTE> data;
-    data.swap(callback->out->data);
+    auto data = std::make_shared<std::vector<BYTE>>();
+    data->swap(callback->out->data);
     callback->Release();
-    return ProbeData(data, size);
+    if (!pdf) return ProbeData(*data, size);
+
+    PdfDocument document;
+    if (!document.OpenMemory(data)) return false;
+    size = document.PageSize(0, screen, false);
+    return size.cx > 0;
 }
 
 // Size of a standalone image. Usually only the start of the file is needed.
@@ -1762,9 +1829,12 @@ struct Slot {
     std::shared_ptr<std::vector<BYTE>> bytes;
     std::shared_ptr<Picture> picture;
     bool busy = false, failed = false;
+    bool embedded = false; // a PDF or PSD inside a ZIP: extracted here, not decoded
+    bool onDemand = false; // too large to extract before it is needed
 };
 
-// One open file: a ZIP archive, a PDF, a PSD or a standalone image.
+// One open file (a ZIP archive, a PDF, a PSD or a standalone image), or one PDF or
+// PSD held in memory after extraction from a ZIP.
 struct Session {
     Archive archive; // used for ZIP files only
     std::shared_ptr<PdfDocument> pdf; // used for PDF files only
@@ -1916,6 +1986,11 @@ struct Session {
         SetBox(view);
         screen = monitor;
         slots.resize(pdf ? (size_t)pdf->pages : zip ? archive.pages.size() : 1);
+        for (size_t i = 0; i < archive.pages.size(); ++i) {
+            const Entry& e = archive.pages[i];
+            slots[i].embedded = IsEmbeddedDocument(e.name.c_str());
+            slots[i].onDemand = slots[i].embedded && e.size > kPrefetchDocBytes;
+        }
 
         // PDFium renders one page at a time, so a single thread is enough.
         if (pdf) return Start(RenderThread);
@@ -1932,13 +2007,43 @@ struct Session {
         return true;
     }
 
+    // Opens a PDF or PSD held in memory, beginning at page 'start' (clamped).
+    bool OpenEmbedded(const std::wstring& name, std::shared_ptr<std::vector<BYTE>> bytes,
+                      SIZE view, SIZE monitor, long long start, int direction)
+    {
+        path = single = name;
+        if (IsPdf(name.c_str())) {
+            pdf = std::make_shared<PdfDocument>();
+            if (!pdf->OpenMemory(std::move(bytes))) return false;
+        } else if (IsPsd(name.c_str()) && GetPsd().ok) {
+            psd = std::make_shared<PsdDocument>();
+            psd->data = std::move(bytes);
+        } else {
+            return false;
+        }
+        SetBox(view);
+        screen = monitor;
+        slots.resize(pdf ? (size_t)pdf->pages : 1);
+        want = (size_t)std::clamp(start, 0LL, (long long)slots.size() - 1);
+        dir = direction;
+        return Start(pdf ? RenderThread : PsdThread);
+    }
+
     void Request(size_t page)
     {
         EnterCriticalSection(&cs);
         if (page != want) dir = page > want ? 1 : -1;
         want = page;
-        for (size_t i = 0; i < slots.size(); ++i)
-            if (!Near(i)) slots[i].picture.reset();
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (Near(i)) continue;
+            Slot& s = slots[i];
+            s.picture.reset();
+            // Documents are never decoded here, so their bytes are released here.
+            if (s.embedded && s.bytes && stored > (kCacheMB << 20)) {
+                stored -= s.bytes->size();
+                s.bytes.reset();
+            }
+        }
         LeaveCriticalSection(&cs);
         WakeAllConditionVariable(&cv);
     }
@@ -1950,6 +2055,17 @@ struct Session {
         while (!slots[page].picture && !slots[page].failed)
             SleepConditionVariableCS(&cv, &cs, INFINITE);
         std::shared_ptr<Picture> result = slots[page].picture;
+        LeaveCriticalSection(&cs);
+        return result;
+    }
+
+    // Blocks until an embedded document is extracted. Returns null if it failed.
+    std::shared_ptr<std::vector<BYTE>> WaitBytes(size_t page)
+    {
+        EnterCriticalSection(&cs);
+        while (!slots[page].bytes && !slots[page].failed)
+            SleepConditionVariableCS(&cv, &cs, INFINITE);
+        std::shared_ptr<std::vector<BYTE>> result = slots[page].bytes;
         LeaveCriticalSection(&cs);
         return result;
     }
@@ -1986,9 +2102,13 @@ struct Extractor : ComObject<IExtractCallback_> {
     Session* session;
     UINT32 target;
     size_t page;
+    size_t limit;
+    UINT64 expected;
     MemoryStream* out = nullptr;
 
-    Extractor(Session* s, UINT32 index, size_t p) : session(s), target(index), page(p) {}
+    Extractor(Session* s, const Entry& e, size_t p)
+        : session(s), target(e.index), page(p), limit(EntryLimit(e.name.c_str())),
+          expected(e.size) {}
     ~Extractor() override { if (out) out->Release(); }
     bool Supports(REFIID iid) override
     {
@@ -2009,6 +2129,10 @@ struct Extractor : ComObject<IExtractCallback_> {
         if (session->stop) return E_ABORT;
         if (mode == 0 && index == target && !out) {
             out = new MemoryStream;
+            out->limit = limit;
+            // Avoids repeated reallocation of large entries.
+            try { out->data.reserve((size_t)std::min<UINT64>(expected, limit)); }
+            catch (...) {}
             out->AddRef();
             *stream = out;
         }
@@ -2033,7 +2157,7 @@ void Session::Extract(size_t page)
         return;
     }
     UINT32 index = archive.pages[page].index;
-    Extractor* callback = new Extractor(this, index, page);
+    Extractor* callback = new Extractor(this, archive.pages[page], page);
     archive.handler->Extract(&index, 1, 0, callback);
     callback->Release();
 }
@@ -2048,8 +2172,9 @@ void Session::ExtractLoop()
                 LeaveCriticalSection(&cs);
                 return;
             }
-            page = FirstInWindow([](const Slot& s) {
-                return !s.bytes && !s.picture && !s.failed;
+            page = FirstInWindow([this](const Slot& s) {
+                return !s.bytes && !s.picture && !s.failed &&
+                       (!s.onDemand || &s == &slots[want]);
             });
             if (page < slots.size()) break;
             SleepConditionVariableCS(&cv, &cs, INFINITE);
@@ -2071,7 +2196,7 @@ void Session::DecodeLoop()
     EnterCriticalSection(&cs);
     while (!stop) {
         size_t page = FirstInWindow([](const Slot& s) {
-            return s.bytes && !s.picture && !s.busy && !s.failed;
+            return !s.embedded && s.bytes && !s.picture && !s.busy && !s.failed;
         });
         if (page == slots.size()) {
             SleepConditionVariableCS(&cv, &cs, INFINITE);
@@ -2215,12 +2340,14 @@ struct PanelRow {
 
 struct Viewer {
     std::shared_ptr<Session> session; // the current file
+    std::shared_ptr<Session> inner; // the PDF or PSD open inside the current ZIP
     std::vector<std::shared_ptr<Session>> cache; // recent and preloaded images
     std::vector<std::shared_ptr<Session>> retired; // cancelled, threads finishing
     Listing listing;
     std::shared_ptr<Picture> shown;
     SIZE size = {}, told = {}; // current image size; last size sent to Opus
-    size_t page = 0;
+    size_t page = 0; // page of the file, or entry of the ZIP
+    size_t sub = 0; // page of the PDF inside a ZIP
     int dir = 1; // browsing direction
     bool pending = false; // a step is posted but not yet handled
     std::wstring message;
@@ -2250,6 +2377,12 @@ struct Viewer {
     POINT press = {};
     int pressScroll = 0;
 };
+
+// The session that produces the picture on screen.
+static Session* Doc(const Viewer* v)
+{
+    return v->inner ? v->inner.get() : v->session.get();
+}
 
 // The pixels for zooming. Requires v->shown.
 static const Image& Current(const Viewer* v)
@@ -2397,30 +2530,61 @@ static HFONT CreateUiFont()
     return CreateFontIndirectW(&metrics.lfMessageFont);
 }
 
+// Vertical extent of the visible glyphs, relative to the baseline (up is positive).
+static bool InkBounds(HDC dc, const std::wstring& text, int& top, int& bottom)
+{
+    const MAT2 identity = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+    bool found = false;
+    for (wchar_t c : text) {
+        if (c == L' ') continue; // nothing visible
+        GLYPHMETRICS gm = {};
+        if (GetGlyphOutlineW(dc, c, GGO_METRICS, &gm, 0, nullptr, &identity) == GDI_ERROR)
+            return false; // not an outline font
+        const int high = (int)gm.gmptGlyphOrigin.y;
+        const int low = high - (int)gm.gmBlackBoxY;
+        top = found ? std::max(top, high) : high;
+        bottom = found ? std::min(bottom, low) : low;
+        found = true;
+    }
+    return found;
+}
+
 // Shows error messages for any file, and the page number for ZIP and PDF files.
+// The background wraps the text.
 static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
 {
     std::wstring text = v->message;
-    if (text.empty() && v->counter && v->session && v->session->Paged())
+    const bool number = text.empty();
+    if (number && v->counter && v->session && v->session->Paged()) {
         text = std::to_wstring(v->page + 1) + L" / " +
                std::to_wstring(v->session->slots.size());
+        if (v->inner && v->inner->pdf) // the page within a PDF inside a ZIP
+            text += L"  (" + std::to_wstring(v->sub + 1) + L" / " +
+                    std::to_wstring(v->inner->slots.size()) + L")";
+    }
     if (text.empty()) return;
 
+    const int saved = SaveDC(dc);
     HFONT font = CreateUiFont();
-    HGDIOBJ old = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+    SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
 
-    // Padding follows the active font, so it scales with DPI and system text size.
     TEXTMETRICW tm = {};
     GetTextMetricsW(dc, &tm);
-    int padX = std::max(1L, tm.tmAveCharWidth);
-    int padY = std::max<long>(2, tm.tmDescent);
+    SIZE extent = {};
+    GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &extent);
 
-    RECT measured = {};
-    DrawTextW(dc, text.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    // By default the line, without the font's blank top margin.
+    int top = tm.tmAscent - std::max(0L, tm.tmInternalLeading);
+    int bottom = -tm.tmDescent;
+    int high = 0, low = 0;
+    if (number && InkBounds(dc, text, high, low)) { // exactly the visible glyphs
+        top = high;
+        bottom = low;
+    }
 
     // Centered, flush with the visible bottom edge, and never larger than that area.
-    int w = std::min(Width(measured) + padX * 2, Width(rc));
-    int h = std::min(Height(measured) + padY * 2, Height(rc));
+    const int w = std::min((int)extent.cx, Width(rc));
+    const int h = std::min(top - bottom, Height(rc));
     RECT box;
     box.left = rc.left + (Width(rc) - w) / 2;
     box.right = box.left + w;
@@ -2429,15 +2593,19 @@ static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
 
     ShadeRect(dc, box);
 
-    RECT inner = box;
-    if (w > padX * 2) InflateRect(&inner, -padX, 0);
-    int oldMode = SetBkMode(dc, TRANSPARENT);
+    IntersectClipRect(dc, box.left, box.top, box.right, box.bottom);
+    SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(255, 255, 255));
-    DrawTextW(dc, text.c_str(), -1, &inner,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    SetBkMode(dc, oldMode);
+    const int baseline = box.bottom + bottom;
+    if (extent.cx <= w) {
+        SetTextAlign(dc, TA_LEFT | TA_BASELINE);
+        TextOutW(dc, box.left, baseline, text.c_str(), (int)text.size());
+    } else { // too long for the window: shorten with an ellipsis
+        RECT line = { box.left, baseline - tm.tmAscent, box.right, baseline + tm.tmDescent };
+        DrawTextW(dc, text.c_str(), -1, &line, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
 
-    SelectObject(dc, old);
+    RestoreDC(dc, saved);
     if (font) DeleteObject(font);
 }
 
@@ -2463,9 +2631,9 @@ static void DrawPanel(HWND hwnd, HDC dc, const RECT& client, Viewer* v)
 {
     v->rows.clear();
     SetRectEmpty(&v->panel);
-    if (!v->layers || !v->shown || !v->session || !v->session->psd || v->visible.empty())
+    if (!v->layers || !v->shown || !v->session || !Doc(v)->psd || v->visible.empty())
         return;
-    const PsdDocument& psd = *v->session->psd;
+    const PsdDocument& psd = *Doc(v)->psd;
     v->rows.push_back({ -1, 0, true, v->panelOpen, true, false });
     if (v->panelOpen) AddRows(v, psd, -1, 0, false);
 
@@ -2533,7 +2701,7 @@ static bool PanelInUse(HWND hwnd, const Viewer* v)
 // A click on the panel: + and - expand or collapse, a name shows or hides its layer.
 static void ClickPanel(HWND hwnd, Viewer* v, POINT p)
 {
-    if (!v->session || !v->session->psd || v->rowHeight <= 0) return;
+    if (!v->session || !Doc(v)->psd || v->rowHeight <= 0) return;
     const int index = (p.y - v->panel.top + v->scroll + v->leading) / v->rowHeight;
     if (index < 0 || index >= (int)v->rows.size()) return;
     const PanelRow row = v->rows[index];
@@ -2545,7 +2713,7 @@ static void ClickPanel(HWND hwnd, Viewer* v, POINT p)
         v->collapsed[row.layer] = !v->collapsed[row.layer];
     } else if (!row.locked) {
         v->visible[row.layer] = !v->visible[row.layer];
-        v->session->SetVisibility(hwnd, v->visible);
+        Doc(v)->SetVisibility(hwnd, v->visible);
     }
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
@@ -2847,36 +3015,135 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     GdiFlush();
 }
 
-static void ShowPage(HWND hwnd, Viewer* v, long long page)
+// Replaces the picture with an error message.
+static void ShowFailure(HWND hwnd, Viewer* v)
 {
-    page = std::clamp(page, 0LL, (long long)v->session->slots.size() - 1);
-    if (page == (long long)v->page) return;
-    v->page = (size_t)page;
-    v->session->Request(v->page);
-    std::shared_ptr<Picture> picture = v->session->Wait(v->page);
-    if (picture) {
-        Display(hwnd, v, picture);
-        return;
-    }
     KillTimer(hwnd, kAnimTimer);
     v->shown.reset();
     v->frame = 0;
     v->size = {};
     SetRectEmpty(&v->view);
     v->message = L"Cannot display " + v->session->Name(v->page);
-    if (v->session->pdf) v->message += L" (page " + std::to_wstring(v->page + 1) + L")";
+    if (Doc(v)->pdf)
+        v->message += L" (page " +
+                      std::to_wstring((v->inner ? v->sub : v->page) + 1) + L")";
     EndZoom(hwnd, v);
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
 }
 
+static void Retire(Viewer* v, std::shared_ptr<Session> s)
+{
+    s->Cancel();
+    v->retired.push_back(std::move(s));
+}
+
+// Frees cancelled sessions without blocking.
+static void Reap(Viewer* v)
+{
+    auto& r = v->retired;
+    r.erase(std::remove_if(r.begin(), r.end(),
+                           [](const std::shared_ptr<Session>& s) { return s->Done(); }),
+            r.end());
+}
+
+// Forgets everything about the layers of the previous document.
+static void ResetPanel(HWND hwnd, Viewer* v)
+{
+    const bool captured = v->pressing;
+    v->pressing = v->dragged = false;
+    if (captured && GetCapture() == hwnd) ReleaseCapture();
+    v->visible.clear();
+    v->collapsed.clear();
+    v->rows.clear();
+    SetRectEmpty(&v->panel);
+    v->scroll = 0;
+}
+
+// Closes the document that was opened from inside a ZIP.
+static void DropInner(HWND hwnd, Viewer* v)
+{
+    ResetPanel(hwnd, v);
+    if (v->inner) {
+        Retire(v, v->inner);
+        v->inner.reset();
+    }
+    v->sub = 0;
+}
+
+// The layer list is complete once a picture exists.
+static void SetupLayers(Viewer* v)
+{
+    const std::shared_ptr<PsdDocument> psd = Doc(v)->psd;
+    if (!psd) return;
+    v->visible = psd->Defaults();
+    v->collapsed.clear();
+    for (const PsdLayer& layer : psd->layers)
+        v->collapsed.push_back(layer.info.type == 2);
+}
+
+// Gets the picture for entry v->page, which has already been requested.
+// An embedded PDF or PSD is opened from memory, at page 'start' (clamped).
+static std::shared_ptr<Picture> OpenEntry(HWND hwnd, Viewer* v, long long start,
+                                          int direction)
+{
+    DropInner(hwnd, v);
+    Session& outer = *v->session;
+    if (!outer.slots[v->page].embedded) {
+        std::shared_ptr<Picture> picture = outer.Wait(v->page);
+        if (picture) SetupLayers(v); // standalone PSD
+        return picture;
+    }
+
+    std::shared_ptr<std::vector<BYTE>> bytes = outer.WaitBytes(v->page);
+    if (!bytes) return nullptr;
+    auto doc = std::make_shared<Session>();
+    const RECT m = Monitor(hwnd).rcMonitor;
+    if (!doc->OpenEmbedded(outer.Name(v->page), bytes, Box(hwnd),
+                           { Width(m), Height(m) }, start, direction))
+        return nullptr;
+
+    // Kept even if this page fails, so the other pages can still be reached.
+    v->inner = doc;
+    v->sub = doc->want;
+    std::shared_ptr<Picture> picture = doc->Wait(v->sub);
+    if (picture) SetupLayers(v);
+    return picture;
+}
+
+// 'page' is the page of the file or the ZIP entry; 'sub' is the page of an
+// embedded PDF. Both are clamped.
+static void ShowPage(HWND hwnd, Viewer* v, long long page, long long sub)
+{
+    page = std::clamp(page, 0LL, (long long)v->session->slots.size() - 1);
+    std::shared_ptr<Picture> picture;
+
+    if (page == (long long)v->page) {
+        if (!v->inner || !v->inner->pdf) return;
+        sub = std::clamp(sub, 0LL, (long long)v->inner->slots.size() - 1);
+        if (sub == (long long)v->sub) return;
+        v->sub = (size_t)sub;
+        v->inner->Request(v->sub);
+        picture = v->inner->Wait(v->sub);
+    } else {
+        const int direction = page > (long long)v->page ? 1 : -1;
+        v->page = (size_t)page;
+        v->session->Request(v->page);
+        picture = OpenEntry(hwnd, v, sub, direction);
+        Reap(v);
+    }
+
+    if (picture) Display(hwnd, v, picture);
+    else ShowFailure(hwnd, v);
+}
+
 // Posted, so that nothing heavy runs inside the keyboard hook.
 // Only one step can be waiting at a time, so steps never pile up.
-static void StepPage(HWND hwnd, Viewer* v, long long step)
+static void StepPage(HWND hwnd, Viewer* v, int direction, bool jump = false)
 {
-    if (!v->session || step == 0 || v->pending) return;
-    v->dir = step < 0 ? -1 : 1;
-    v->pending = PostMessageW(hwnd, kStep, 0, (LPARAM)step) != FALSE;
+    if (!v->session || v->pending) return;
+    v->dir = direction;
+    v->pending = PostMessageW(hwnd, kStep, jump, direction) != FALSE;
 }
 
 // Scrolls the layers panel if the cursor is over it.
@@ -2932,9 +3199,13 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time
         return true;
     case VK_HOME: case VK_END: {
         // Jumps stay inside the current archive or PDF.
-        long long target = key == VK_HOME ? 0 : (long long)v->session->slots.size() - 1;
-        if (target == (long long)v->page) return v->zooming;
-        StepPage(hwnd, v, target - (long long)v->page);
+        const bool home = key == VK_HOME;
+        const size_t entry = home ? 0 : v->session->slots.size() - 1;
+        bool there = v->page == entry;
+        if (there && v->inner && v->inner->pdf)
+            there = v->sub == (home ? 0 : v->inner->slots.size() - 1);
+        if (there) return v->zooming;
+        StepPage(hwnd, v, home ? -1 : 1, true);
         return true;
     }
     default:
@@ -2982,21 +3253,6 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 }
 
 // ================================================================ Loading
-
-static void Retire(Viewer* v, std::shared_ptr<Session> s)
-{
-    s->Cancel();
-    v->retired.push_back(std::move(s));
-}
-
-// Frees cancelled sessions without blocking.
-static void Reap(Viewer* v)
-{
-    auto& r = v->retired;
-    r.erase(std::remove_if(r.begin(), r.end(),
-                           [](const std::shared_ptr<Session>& s) { return s->Done(); }),
-            r.end());
-}
 
 // Returns a cached session, or starts a new one.
 static std::shared_ptr<Session> Acquire(HWND hwnd, Viewer* v, const wchar_t* path)
@@ -3088,25 +3344,12 @@ static void Prefetch(HWND hwnd, Viewer* v)
     for (size_t i = 1; i < wanted.size(); ++i) Acquire(hwnd, v, wanted[i].c_str());
 }
 
-// Forgets everything about the layers of the previous file.
-static void ResetPanel(HWND hwnd, Viewer* v)
-{
-    const bool captured = v->pressing;
-    v->pressing = v->dragged = false;
-    if (captured && GetCapture() == hwnd) ReleaseCapture();
-    v->visible.clear();
-    v->collapsed.clear();
-    v->rows.clear();
-    SetRectEmpty(&v->panel);
-    v->scroll = 0;
-}
-
 // Detaches the current file. A standalone image stays cached.
 static void Unload(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
     EndZoom(hwnd, v);
-    ResetPanel(hwnd, v);
+    DropInner(hwnd, v);
     if (v->session) {
         if (IsDocument(v->session->path.c_str())) Retire(v, v->session);
         v->session.reset();
@@ -3156,18 +3399,17 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
         }
         v->session->SetBox(Box(hwnd));
         v->session->Request(0);
-        std::shared_ptr<Picture> picture = v->session->Wait(0);
-        if (!picture) {
+        std::shared_ptr<Picture> picture = OpenEntry(hwnd, v, 0, 1);
+        // A ZIP with more to show stays open when its first page fails.
+        const bool browsable = IsZip(path) &&
+            (v->session->slots.size() > 1 || (v->inner && v->inner->slots.size() > 1));
+        if (!picture && !browsable) {
             Clear(hwnd, v);
             return FALSE;
         }
-        if (v->session->psd) { // the layer list is complete once a picture exists
-            v->visible = v->session->psd->Defaults();
-            for (const PsdLayer& layer : v->session->psd->layers)
-                v->collapsed.push_back(layer.info.type == 2);
-        }
         if (turned) v->counter = true; // painted together with the first page
-        Display(hwnd, v, picture);
+        if (picture) Display(hwnd, v, picture);
+        else ShowFailure(hwnd, v);
         if (turned) ShowCounter(hwnd, v);
     } catch (...) {
         Clear(hwnd, v);
@@ -3200,24 +3442,36 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case kStep: {
         v->pending = false;
         if (!v->session) return 0;
-        const long long step = (long long)lp;
-        if (step < 0 ? v->page == 0 : v->page + 1 >= v->session->slots.size()) {
+        const int dir = lp < 0 ? -1 : 1;
+        const size_t count = v->session->slots.size();
+        long long page = (long long)v->page, sub = (long long)v->sub;
+
+        if (wp) { // Home or End
+            page = dir < 0 ? 0 : (long long)count - 1;
+            sub = dir < 0 ? 0 : kLastPage;
+        } else if (v->inner && v->inner->pdf &&
+                   (dir < 0 ? v->sub > 0 : v->sub + 1 < v->inner->slots.size())) {
+            sub += dir; // within an embedded PDF
+        } else if (dir < 0 ? v->page == 0 : v->page + 1 >= count) {
             // Past either end: ask Opus for the neighbouring file, once.
-            const int dir = step < 0 ? -1 : 1;
             if (Turning(dir)) return 0;
             t_gate.turning = dir;
             t_gate.turnStart = GetTickCount();
             v->wheel = 0;
             // Opus may load the file or destroy this window during the call,
             // so v must not be used afterwards.
-            const UINT_PTR action = step < 0 ? DVIEWERACTION_PREV : DVIEWERACTION_NEXT;
+            const UINT_PTR action = dir < 0 ? DVIEWERACTION_PREV : DVIEWERACTION_NEXT;
             NMHDR nmh = { hwnd, action, static_cast<UINT>(DVPN_BUTTONACTION) };
             SendMessageW(GetParent(hwnd), WM_NOTIFY, nmh.idFrom,
                          reinterpret_cast<LPARAM>(&nmh));
             return 0;
+        } else {
+            page += dir;
+            sub = dir < 0 ? kLastPage : 0;
         }
         ShowCounter(hwnd, v); // first, so the new page is painted with its index
-        try { ShowPage(hwnd, v, (long long)v->page + step); } catch (...) {}
+        try { ShowPage(hwnd, v, page, sub); } catch (...) {}
+        InvalidateRect(hwnd, nullptr, FALSE); // the inner page count may be new
         ShowCounter(hwnd, v); // the 100 ms starts once the page is on screen
         MarkReady();
         return 0;
@@ -3229,8 +3483,8 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case kLayersReady: {
-        if (!v->session || !v->session->psd) return 0;
-        std::shared_ptr<Picture> picture = v->session->Latest();
+        if (!v->session || !Doc(v)->psd) return 0;
+        std::shared_ptr<Picture> picture = Doc(v)->Latest();
         if (picture && picture != v->shown) {
             v->shown = picture;
             LockView(hwnd, v);
@@ -3370,6 +3624,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         // Pre-scale later pages and files for the new size.
         if (v->session) v->session->SetBox(Box(hwnd));
+        if (v->inner) v->inner->SetBox(Box(hwnd));
         for (const auto& s : v->cache) s->SetBox(Box(hwnd));
         LockView(hwnd, v);
         UpdateZoom(v);
@@ -3430,7 +3685,8 @@ PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND hwnd, LPWSTR name, LPVIEWERPLUGINFILEI
         if (IsZip(name)) {
             Archive archive;
             if (!archive.Open(name)) return FALSE;
-            if (!ProbeDimensions(archive, size)) size = {};
+            RECT m = Monitor(hwnd).rcMonitor;
+            if (!ProbeDimensions(archive, { Width(m), Height(m) }, size)) size = {};
         } else if (IsPdf(name)) {
             PdfDocument pdf;
             if (!pdf.Open(name)) return FALSE;
